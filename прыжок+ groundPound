@@ -1,0 +1,352 @@
+--!strict
+-- Ground Pound + M1 combo helper: robust button handling + safer combo execution.
+
+task.wait(1)
+
+-- ==========================================
+-- ⚙️ НАСТРОЙКИ КОМБО
+-- ==========================================
+local SETTINGS = {
+    FirstJumpPower = 70,
+    SecondJumpPower = 70,
+
+    DelayBetweenJumps = 0.06,
+    DelayBeforeGroundPound = 0.0,
+
+    GroundPoundArg = 1786968963.8281,
+    
+    -- 🆕 Настройки M1 (удар после Ground Pound)
+    Mouse1Arg1 = true,
+    Mouse1Arg2 = 1787311424.3362,
+
+    DragThreshold = 50,
+    ComboCooldown = 0.35,
+    RemoteWaitTimeout = 10,
+}
+-- ==========================================
+
+local Players = game:GetService("Players")
+local ReplicatedFirst = game:GetService("ReplicatedFirst")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+
+local function waitForChild(parent: Instance, childName: string, timeout: number): Instance?
+    local child = parent:FindFirstChild(childName)
+    if child then
+        return child
+    end
+
+    local ok, result = pcall(function()
+        return parent:WaitForChild(childName, timeout)
+    end)
+
+    if ok then
+        return result
+    end
+
+    warn(("Не удалось дождаться %s.%s"):format(parent:GetFullName(), childName))
+    return nil
+end
+
+-- ==========================================
+-- 📡 ПОИСК РЕМОУТОВ (Универсальный для Pound и M1)
+-- ==========================================
+local function findRemote(eventName: string): RemoteEvent?
+    local remotes = waitForChild(ReplicatedStorage, "Remotes", SETTINGS.RemoteWaitTimeout)
+    if not remotes then return nil end
+
+    local gameFolder = waitForChild(remotes, "game", SETTINGS.RemoteWaitTimeout)
+    if not gameFolder then return nil end
+
+    local actionFolder = waitForChild(gameFolder, "action", SETTINGS.RemoteWaitTimeout)
+    if not actionFolder then return nil end
+
+    local event = waitForChild(actionFolder, eventName, SETTINGS.RemoteWaitTimeout)
+    if event and event:IsA("RemoteEvent") then
+        return event
+    end
+
+    warn(eventName .. " найден, но это не RemoteEvent")
+    return nil
+end
+
+local groundPoundEvent = findRemote("groundPound")
+local mouse1Event = findRemote("mouse1")
+
+-- ==========================================
+-- 📡 СКАНЕР АНИМАЦИЙ
+-- ==========================================
+local foundAirAnim: Animation? = nil
+local foundNormalAnim: Animation? = nil
+
+local function scanForAnimations()
+    foundAirAnim = nil
+    foundNormalAnim = nil
+
+    local containers = {
+        ReplicatedStorage,
+        ReplicatedFirst,
+        player.Character,
+    }
+
+    for _, container in ipairs(containers) do
+        if container then
+            for _, obj in ipairs(container:GetDescendants()) do
+                if obj:IsA("Animation") then
+                    local name = obj.Name:lower()
+                    if name:match("air") or name:match("double") or name:match("jump2") or name:match("flip") then
+                        foundAirAnim = obj
+                    elseif name:match("jump") and not foundNormalAnim then
+                        foundNormalAnim = obj
+                    end
+                end
+            end
+        end
+    end
+
+    if foundAirAnim then
+        print("✅ Сканер: Воздушная анимация найдена -", foundAirAnim.Name)
+    else
+        print("⚠️ Сканер: Воздушная анимация НЕ найдена. Будет использована стандартная.")
+    end
+end
+
+scanForAnimations()
+player.CharacterAdded:Connect(function()
+    task.wait(1)
+    scanForAnimations()
+end)
+
+local function playAnim(animObj: Animation?)
+    if not animObj then return end
+
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+
+    local animator = hum:FindFirstChildOfClass("Animator")
+    if not animator then
+        animator = Instance.new("Animator")
+        animator.Parent = hum
+    end
+
+    local ok, err = pcall(function()
+        local track = animator:LoadAnimation(animObj)
+        track:Play(0.05)
+    end)
+
+    if not ok then
+        warn("Ошибка проигрывания анимации:", err)
+    end
+end
+
+-- ==========================================
+-- 🖥️ ИНТЕРФЕЙС
+-- ==========================================
+local uiParent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+local oldGui = uiParent:FindFirstChild("GroundPoundComboUI")
+if oldGui then
+    oldGui:Destroy()
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "GroundPoundComboUI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = uiParent
+
+local btn = Instance.new("TextButton")
+btn.Name = "ComboButton"
+btn.Size = UDim2.new(0, 220, 0, 56)
+btn.Position = UDim2.new(0.5, -110, 0, 150)
+btn.BackgroundColor3 = Color3.fromRGB(30, 150, 60)
+btn.AutoButtonColor = true
+btn.Active = true
+btn.Selectable = true
+btn.Text = "COMBO: 2x Jump + Pound + M1"
+btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 16
+btn.Parent = gui
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+-- Надежное перетаскивание
+local dragging = false
+local dragInput: InputObject? = nil
+local dragStart = Vector2.zero
+local startPos = btn.Position
+local movedDuringCurrentPress = false
+
+local function setButtonReady()
+    btn.Text = "COMBO: 2x Jump + Pound + M1"
+    btn.BackgroundColor3 = Color3.fromRGB(30, 150, 60)
+end
+
+btn.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
+    end
+
+    dragging = true
+    dragInput = input
+    dragStart = Vector2.new(input.Position.X, input.Position.Y)
+    startPos = btn.Position
+    movedDuringCurrentPress = false
+end)
+
+btn.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if not dragging or input ~= dragInput then
+        return
+    end
+
+    local currentPos = Vector2.new(input.Position.X, input.Position.Y)
+    local delta = currentPos - dragStart
+    if delta.Magnitude >= SETTINGS.DragThreshold then
+        movedDuringCurrentPress = true
+    end
+
+    btn.Position = UDim2.new(
+        startPos.X.Scale,
+        startPos.X.Offset + delta.X,
+        startPos.Y.Scale,
+        startPos.Y.Offset + delta.Y
+    )
+end)
+
+local function stopDragging(input: InputObject)
+    if dragInput ~= input and input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
+    end
+
+    dragging = false
+    dragInput = nil
+
+    task.delay(0.05, function()
+        movedDuringCurrentPress = false
+    end)
+end
+
+btn.InputEnded:Connect(stopDragging)
+UserInputService.InputEnded:Connect(stopDragging)
+
+-- ==========================================
+-- 🎮 ЛОГИКА КОМБО
+-- ==========================================
+local isComboActive = false
+local lastComboTime = 0
+
+local function getLiveCharacterParts(): (Humanoid?, BasePart?)
+    local char = player.Character
+    if not char then return nil, nil end
+
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp or not hrp:IsA("BasePart") or hum.Health <= 0 then
+        return nil, nil
+    end
+
+    return hum, hrp
+end
+
+local function performCombo()
+    local hum, hrp = getLiveCharacterParts()
+    if not hum or not hrp then
+        warn("Комбо отменено: персонаж, Humanoid или HumanoidRootPart не готовы")
+        return
+    end
+
+    if not groundPoundEvent then
+        groundPoundEvent = findRemote("groundPound")
+    end
+    if not mouse1Event then
+        mouse1Event = findRemote("mouse1")
+    end
+
+    -- Прыжок 1
+    playAnim(foundNormalAnim)
+    hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+    hum.Jump = true
+    hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    local vel1 = hrp.AssemblyLinearVelocity
+    hrp.AssemblyLinearVelocity = Vector3.new(vel1.X, SETTINGS.FirstJumpPower, vel1.Z)
+
+    task.wait(SETTINGS.DelayBetweenJumps)
+
+    hum, hrp = getLiveCharacterParts()
+    if not hum or not hrp then return end
+
+    -- Прыжок 2
+    playAnim(foundAirAnim)
+    hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+    hum.Jump = true
+    hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    local vel2 = hrp.AssemblyLinearVelocity
+    hrp.AssemblyLinearVelocity = Vector3.new(vel2.X, SETTINGS.SecondJumpPower, vel2.Z)
+
+    task.wait(SETTINGS.DelayBeforeGroundPound)
+
+    -- Ground Pound
+    if groundPoundEvent then
+        local ok, err = pcall(function()
+            groundPoundEvent:FireServer(SETTINGS.GroundPoundArg)
+        end)
+        if not ok then
+            warn("Ошибка Ground Pound RemoteEvent:", err)
+        end
+    else
+        warn("Комбо выполнено без Ground Pound: RemoteEvent не найден")
+    end
+
+    -- 🆕 Сразу же M1 (Удар) без задержек!
+    if mouse1Event then
+        local okM1, errM1 = pcall(function()
+            mouse1Event:FireServer(SETTINGS.Mouse1Arg1, SETTINGS.Mouse1Arg2)
+        end)
+        if not okM1 then
+            warn("Ошибка M1 RemoteEvent:", errM1)
+        end
+    else
+        warn("Комбо выполнено без M1: RemoteEvent не найден")
+    end
+end
+
+local function startCombo()
+    if movedDuringCurrentPress then
+        return
+    end
+
+    local now = os.clock()
+    if isComboActive or now - lastComboTime < SETTINGS.ComboCooldown then
+        return
+    end
+
+    isComboActive = true
+    lastComboTime = now
+    btn.Text = "Выполняется..."
+    btn.BackgroundColor3 = Color3.fromRGB(80, 80, 80)
+
+    task.spawn(function()
+        local ok, err = pcall(performCombo)
+        if not ok then
+            warn("Ошибка выполнения комбо:", err)
+        end
+
+        isComboActive = false
+        setButtonReady()
+    end)
+end
+
+btn.MouseButton1Click:Connect(startCombo)
+btn.TouchTap:Connect(startCombo)
+btn.Activated:Connect(startCombo)
+
+print("✅ Combo V6 (Pound + M1) загружен!")

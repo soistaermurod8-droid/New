@@ -1,0 +1,179 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local lp = Players.LocalPlayer
+
+local DASH_THRESHOLD = 15
+local MIN_DASH_SPEED = 35
+local enabled = false
+
+local pg = lp.PlayerGui
+local old = pg:FindFirstChild("AerialSpamGUI")
+if old then old:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "AerialSpamGUI"
+sg.ResetOnSpawn = false
+sg.IgnoreGuiInset = true
+sg.Parent = pg
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 150, 0, 46)
+btn.Position = UDim2.new(0, 8, 0, 8)
+btn.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+btn.Text = "🦶 Aerial Spam: OFF"
+btn.TextColor3 = Color3.new(1,1,1)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 12
+btn.BorderSizePixel = 0
+btn.Active = true
+btn.Parent = sg
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+
+local debugLbl = Instance.new("TextLabel")
+debugLbl.Size = UDim2.new(0, 220, 0, 16)
+debugLbl.Position = UDim2.new(0, 8, 0, 56)
+debugLbl.BackgroundTransparency = 1
+debugLbl.Text = ""
+debugLbl.TextColor3 = Color3.fromRGB(160, 160, 160)
+debugLbl.Font = Enum.Font.Gotham
+debugLbl.TextSize = 10
+debugLbl.TextXAlignment = Enum.TextXAlignment.Left
+debugLbl.Parent = sg
+
+local dragInputId = nil
+local dragStartPos = nil
+local btnStartPos = nil
+local movedDistance = 0
+local DRAG_THRESHOLD = 8
+
+btn.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.Touch
+    and input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+        return
+    end
+    if dragInputId ~= nil then return end
+    dragInputId = input
+    dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+    btnStartPos = btn.Position
+    movedDistance = 0
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if input ~= dragInputId then return end
+    local delta = Vector2.new(
+        input.Position.X - dragStartPos.X,
+        input.Position.Y - dragStartPos.Y
+    )
+    movedDistance = delta.Magnitude
+    btn.Position = UDim2.new(
+        btnStartPos.X.Scale, btnStartPos.X.Offset + delta.X,
+        btnStartPos.Y.Scale, btnStartPos.Y.Offset + delta.Y
+    )
+end)
+
+local spamId = 0
+
+UserInputService.InputEnded:Connect(function(input)
+    if input ~= dragInputId then return end
+    if movedDistance < DRAG_THRESHOLD then
+        enabled = not enabled
+        if enabled then
+            btn.Text = "🦶 Aerial Spam: ON"
+            btn.BackgroundColor3 = Color3.fromRGB(30, 110, 30)
+        else
+            btn.Text = "🦶 Aerial Spam: OFF"
+            btn.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+            debugLbl.Text = ""
+            spamId = spamId + 1 -- останавливает текущий цикл спама
+        end
+    end
+    dragInputId = nil
+    dragStartPos = nil
+    btnStartPos = nil
+    movedDistance = 0
+end)
+
+local function safe(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then warn("[AerialSpam] "..tostring(err)) end
+    return ok
+end
+
+local function getHumanoid()
+    local char = lp.Character
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getHRP()
+    local char = lp.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHorizontalSpeed()
+    local hrp = getHRP()
+    if not hrp then return 0 end
+    local v = hrp.Velocity
+    return math.sqrt(v.X^2 + v.Z^2)
+end
+
+local function fireAerial()
+    safe(function()
+        local args = {
+            os.clock() + tick()
+        }
+        game:GetService("ReplicatedStorage")
+            :WaitForChild("Remotes")
+            :WaitForChild("game")
+            :WaitForChild("action")
+            :WaitForChild("aerial")
+            :FireServer(unpack(args))
+    end)
+end
+
+local function startInfiniteSpam()
+    spamId = spamId + 1
+    local myId = spamId
+
+    task.spawn(function()
+        while enabled and spamId == myId do
+            fireAerial()
+            task.wait(0.03)
+        end
+    end)
+end
+
+local lastSpeed = 0
+local lastCheckTime = tick()
+local triggered = false
+
+RunService.Heartbeat:Connect(function()
+    if not enabled then
+        triggered = false
+        return
+    end
+
+    local hum = getHumanoid()
+    if not hum then return end
+
+    local now = tick()
+    local dt = now - lastCheckTime
+    if dt <= 0 then return end
+
+    local speed = getHorizontalSpeed()
+    local accel = (speed - lastSpeed) / dt
+
+    debugLbl.Text = "Speed:"..math.floor(speed).." Accel:"..math.floor(accel)
+
+    if not triggered and accel > DASH_THRESHOLD and speed > MIN_DASH_SPEED then
+        triggered = true
+        debugLbl.Text = "🦶 Бесконечный спам Aerial"
+        startInfiniteSpam()
+    end
+
+    lastSpeed = speed
+    lastCheckTime = now
+end)
+
+print("[AerialSpam] Готово")

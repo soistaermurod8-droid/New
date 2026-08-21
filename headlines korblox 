@@ -1,0 +1,90 @@
+local Players = game:GetService("Players")
+local player = Players.LocalPlayer
+
+-- Части, которые прячем (покрывает и R6, и R15)
+local PARTS_TO_HIDE = {
+    "Head",
+    -- R6
+    "Right Leg",
+    "Left Arm",
+    -- R15 — правая нога
+    "RightUpperLeg",
+    "RightLowerLeg",
+    "RightFoot",
+    -- R15 — левая рука
+    "LeftUpperArm",
+    "LeftLowerArm",
+    "LeftHand",
+}
+
+local function hidePart(part)
+    if not part:IsA("BasePart") then
+        return
+    end
+
+    -- Полностью прячем визуально, не трогая физику/коллизии
+    part.LocalTransparencyModifier = 1
+    part.Transparency = 1
+
+    -- Держим прозрачность, если игра пытается её вернуть
+    part:GetPropertyChangedSignal("LocalTransparencyModifier"):Connect(function()
+        if part.LocalTransparencyModifier ~= 1 then
+            part.LocalTransparencyModifier = 1
+        end
+    end)
+end
+
+local function hideDecorations(character, part)
+    -- Прячем лицо, текстуры на этой части
+    for _, child in ipairs(part:GetChildren()) do
+        if child:IsA("Decal") or child:IsA("Texture") then
+            child.Transparency = 1
+        end
+    end
+end
+
+local function processCharacter(character)
+    -- Скрываем сами части тела
+    for _, partName in ipairs(PARTS_TO_HIDE) do
+        local part = character:FindFirstChild(partName)
+        if part then
+            hidePart(part)
+            hideDecorations(character, part)
+        end
+    end
+
+    -- Прячем аксессуары, прикреплённые к голове/правой ноге/левой руке
+    for _, acc in ipairs(character:GetChildren()) do
+        if acc:IsA("Accessory") then
+            local handle = acc:FindFirstChild("Handle")
+            local attachment = handle and handle:FindFirstChildOfClass("Attachment")
+            if attachment then
+                local name = attachment.Name
+                if name:find("Hat") or name:find("Hair") or name:find("Face")
+                    or name:find("Head") or name:find("RightFoot") or name:find("RightLeg")
+                    or name:find("LeftHand") or name:find("LeftArm") then
+                    hidePart(handle)
+                end
+            end
+        end
+    end
+end
+
+local function onCharacterAdded(character)
+    -- Ждём загрузки основных частей
+    character:WaitForChild("HumanoidRootPart", 10)
+    task.wait(0.3)
+    processCharacter(character)
+
+    -- Если аксессуары/части добавятся позже — обрабатываем их тоже
+    character.ChildAdded:Connect(function()
+        task.wait(0.1)
+        processCharacter(character)
+    end)
+end
+
+if player.Character then
+    onCharacterAdded(player.Character)
+end
+
+player.CharacterAdded:Connect(onCharacterAdded)

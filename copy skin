@@ -1,0 +1,832 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+local CoreGui = game:GetService("CoreGui")
+
+-- State ---------------------------------------------------------------
+local fakeModel = nil
+local syncBound = false
+local SYNC_BIND_NAME = "SkinSwapSync"
+local hiddenObjects = {}
+local descAddedConn = nil
+local ancestryConn = nil
+local collisionConns = {}
+local accBackups = {}
+local faceBackup = nil
+
+-- PART name mapping between rigs (fake part name -> candidates on you)
+local PART_NAME_MAP = {
+    -- R15 fake -> R6 you
+    ["UpperTorso"] = {"Torso"},
+    ["LowerTorso"] = {"Torso"},
+    ["LeftUpperArm"] = {"Left Arm"},
+    ["LeftLowerArm"] = {"Left Arm"},
+    ["LeftHand"] = {"Left Arm"},
+    ["RightUpperArm"] = {"Right Arm"},
+    ["RightLowerArm"] = {"Right Arm"},
+    ["RightHand"] = {"Right Arm"},
+    ["LeftUpperLeg"] = {"Left Leg"},
+    ["LeftLowerLeg"] = {"Left Leg"},
+    ["LeftFoot"] = {"Left Leg"},
+    ["RightUpperLeg"] = {"Right Leg"},
+    ["RightLowerLeg"] = {"Right Leg"},
+    ["RightFoot"] = {"Right Leg"},
+    -- R6 fake -> R15 you
+    ["Torso"] = {"UpperTorso", "LowerTorso"},
+    ["Left Arm"] = {"LeftUpperArm"},
+    ["Right Arm"] = {"RightUpperArm"},
+    ["Left Leg"] = {"LeftUpperLeg"},
+    ["Right Leg"] = {"RightUpperLeg"},
+}
+
+local function unhideRealCharacter()
+    for obj, props in pairs(hiddenObjects) do
+        pcall(function()
+            if obj then
+                if props.Transparency ~= nil then obj.Transparency = props.Transparency end
+                if props.Enabled ~= nil then obj.Enabled = props.Enabled end
+            end
+        end)
+    end
+    hiddenObjects = {}
+end
+
+local function removeDisguise()
+    if syncBound then
+        pcall(function() RunService:UnbindFromRenderStep(SYNC_BIND_NAME) end)
+        syncBound = false
+    end
+    if descAddedConn then descAddedConn:Disconnect() descAddedConn = nil end
+    if ancestryConn then ancestryConn:Disconnect() ancestryConn = nil end
+    for _, conn in ipairs(collisionConns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    collisionConns = {}
+
+    accBackups = {}
+    faceBackup = nil
+
+    if fakeModel then
+        pcall(function() fakeModel:Destroy() end)
+        fakeModel = nil
+    end
+
+    unhideRealCharacter()
+end
+
+local function hideRealCharacter(char)
+    local function hideObj(obj)
+        if obj:FindFirstAncestorOfClass("Tool") then return end
+
+        if obj:IsA("BasePart") or obj:IsA("Decal") then
+            if hiddenObjects[obj] == nil then
+                hiddenObjects[obj] = { Transparency = obj.Transparency }
+            end
+            pcall(function() obj.Transparency = 1 end)
+        elseif obj:IsA("BillboardGui") or obj:IsA("SurfaceGui") then
+            if hiddenObjects[obj] == nil then
+                hiddenObjects[obj] = { Enabled = obj.Enabled }
+            end
+            pcall(function() obj.Enabled = false end)
+        end
+    end
+
+    for _, obj in ipairs(char:GetDescendants()) do
+        hideObj(obj)
+    end
+
+    descAddedConn = char.DescendantAdded:Connect(function(obj)
+        if fakeModel and fakeModel.Parent then
+            task.wait()
+            hideObj(obj)
+        end
+    end)
+end
+
+local function get_user_info(name_input)
+    local partial = name_input:lower()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            if p.Name:lower():sub(1, #partial) == partial
+            or p.DisplayName:lower():sub(1, #partial) == partial then
+                return p, p.UserId
+            end
+        end
+    end
+    local success, id = pcall(function()
+        return Players:GetUserIdFromNameAsync(name_input)
+    end)
+    if success and id then return nil, id end
+    return nil, nil
+end
+
+local function countAccessories(model)
+    local n = 0
+    for _, obj in ipairs(model:GetChildren()) do
+        if obj:IsA("Accessory") then n = n + 1 end
+    end
+    return n
+end
+
+local function hasClothing(model)
+    return model:FindFirstChildOfClass("Shirt") ~= nil
+        or model:FindFirstChildOfClass("Pants") ~= nil
+        or model:FindFirstChildOfClass("ShirtGraphic") ~= nil
+end
+
+-- Bind pose of a model: CFrame of every part relative to the root with Transform = identity
+local function computeBindPose(model, rootPart)
+    local joints = {}
+    for _, obj in ipairs(model:GetDescendants()) do
+        if (obj:IsA("Motor6D") or obj:IsA("Weld") or obj:IsA("ManualWeld"))
+        and obj.Part0 and obj.Part1 and obj.Part0 ~= obj.Part1 then
+            table.insert(joints, { p0 = obj.Part0, p1 = obj.Part1, C0 = obj.C0, C1 = obj.C1 })
+        end
+    end
+    local bind = { [rootPart] = CFrame.new() }
+    for _ = 1, #joints do
+        local progressed = false
+        for _, j in ipairs(joints) do
+            if bind[j.p0] and not bind[j.p1] then
+                bind[j.p1] = bind[j.p0] * j.C0 * j.C1:Inverse()
+                progressed = true
+            elseif bind[j.p1] and not bind[j.p0] then
+                bind[j.p0] = bind[j.p1] * j.C1 * j.C0:Inverse()
+                progressed = true
+            end
+        end
+        if not progressed then break end
+    end
+    return bind
+end
+
+-- Clone a live character from workspace (for special/in-game skins) -------
+local function cloneLiveCharacter(targetPlayer)
+    local tChar = targetPlayer.Character
+    if not tChar or not tChar.Parent then return nil end
+    if not tChar:FindFirstChildWhichIsA("BasePart", true) then return nil end
+
+    local wasArchivable = tChar.Archivable
+    local clone = nil
+    pcall(function()
+        tChar.Archivable = true
+        clone = tChar:Clone()
+        tChar.Archivable = wasArchivable
+    end)
+    if not clone then
+        pcall(function() tChar.Archivable = wasArchivable end)
+        return nil
+    end
+
+    for _, obj in ipairs(clone:GetDescendants()) do
+        if obj:IsA("Tool") or obj:IsA("BillboardGui") or obj:IsA("SurfaceGui")
+        or obj:IsA("Highlight") or obj:IsA("SelectionBox") then
+            pcall(function() obj:Destroy() end)
+        end
+    end
+    return clone
+end
+
+-- Main function ------------------------------------------------------------
+local function execute_universal_copy(input_text)
+    local myChar = LocalPlayer.Character
+    if not myChar then warn("No character") return end
+    local myHum = myChar:FindFirstChildOfClass("Humanoid")
+    local myRoot = myChar:FindFirstChild("HumanoidRootPart")
+    if not myRoot or not myHum then warn("No Humanoid/RootPart") return end
+
+    local targetPlayer, userId = get_user_info(input_text)
+    if not targetPlayer and not userId then warn("Player not found!") return end
+
+    removeDisguise()
+    myChar = LocalPlayer.Character
+    myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+    if not myChar or not myRoot or not myHum then return end
+
+    local rigEnum = (myHum.RigType == Enum.HumanoidRigType.R6)
+        and Enum.HumanoidRigType.R6 or Enum.HumanoidRigType.R15
+
+    local model, modelSource = nil, "none"
+    local isLiveClone = false
+
+    -- 1. PRIORITY: player is in the server -> clone their real character
+    if targetPlayer then
+        model = cloneLiveCharacter(targetPlayer)
+        if model then
+            isLiveClone = true
+            modelSource = "live-clone"
+        end
+    end
+
+    -- 2. Fallback: web avatar (special in-game skins are NOT available this way)
+    if not model and userId then
+        if not targetPlayer then
+            warn("[SkinSwap] Target is not in this server: special skin unavailable, loading web avatar")
+        end
+        local desc = nil
+        for _ = 1, 3 do
+            local okD, d = pcall(function()
+                return Players:GetHumanoidDescriptionFromUserId(userId)
+            end)
+            if okD and d then desc = d break end
+            task.wait(0.4)
+        end
+
+        if desc then
+            for _ = 1, 3 do
+                pcall(function()
+                    model = Players:CreateHumanoidModelFromDescription(desc, rigEnum, Enum.AssetTypeVerification.ClientOnly)
+                end)
+                if not model then
+                    pcall(function()
+                        model = Players:CreateHumanoidModelFromDescription(desc, rigEnum)
+                    end)
+                end
+                if model then modelSource = "description(" .. tostring(rigEnum) .. ")" break end
+                task.wait(0.4)
+            end
+        end
+        if not model then
+            for _ = 1, 3 do
+                pcall(function()
+                    model = Players:CreateHumanoidModelFromUserId(userId)
+                end)
+                if model then modelSource = "userId" break end
+                task.wait(0.4)
+            end
+        end
+    end
+
+    if not model then
+        warn("[SkinSwap] Failed to get the player's model")
+        return
+    end
+
+    -- 3. Donor transplant of accessories/face/clothing — only for avatar models
+    if not isLiveClone then
+        local modelHead = model:FindFirstChild("Head")
+        local needAcc = countAccessories(model) == 0
+        local needFace = modelHead ~= nil and modelHead:FindFirstChildOfClass("Decal") == nil
+        local needClothes = not hasClothing(model)
+        if needAcc or needFace or needClothes then
+            local donor = nil
+            for _ = 1, 3 do
+                local okDonor, d = pcall(function()
+                    return Players:CreateHumanoidModelFromUserId(userId)
+                end)
+                if okDonor and d then donor = d break end
+                task.wait(0.5)
+            end
+            if donor then
+                if needAcc then
+                    for _, acc in ipairs(donor:GetChildren()) do
+                        if acc:IsA("Accessory") then acc.Parent = model end
+                    end
+                end
+                if needClothes then
+                    for _, cl in ipairs(donor:GetChildren()) do
+                        if cl:IsA("Shirt") or cl:IsA("Pants") or cl:IsA("ShirtGraphic") then
+                            cl:Clone().Parent = model
+                        end
+                    end
+                end
+                if needFace and modelHead then
+                    local dh = donor:FindFirstChild("Head")
+                    local df = dh and dh:FindFirstChildOfClass("Decal")
+                    if df then df:Clone().Parent = modelHead end
+                end
+                donor:Destroy()
+            end
+        end
+    end
+
+    fakeModel = model
+    fakeModel.Name = "SkinOverlay_" .. LocalPlayer.Name
+
+    -- Do NOT delete the Humanoid (clothing won't render without it),
+    -- but fully neutralize it so it can't force collisions or move parts.
+    local fakeHum = fakeModel:FindFirstChildOfClass("Humanoid")
+    if fakeHum then
+        pcall(function()
+            fakeHum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+            fakeHum.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+            fakeHum.EvaluateStateMachine = false
+            fakeHum.PlatformStand = true
+            fakeHum.RequiresNeck = false
+            fakeHum.BreakJointsOnDeath = false
+            fakeHum.AutoRotate = false
+            fakeHum.WalkSpeed = 0
+            fakeHum.JumpPower = 0
+        end)
+        pcall(function()
+            fakeHum:ChangeState(Enum.HumanoidStateType.Physics)
+        end)
+        local animator = fakeHum:FindFirstChildOfClass("Animator")
+        if animator then pcall(function() animator:Destroy() end) end
+    end
+
+    for _, obj in ipairs(fakeModel:GetDescendants()) do
+        if obj:IsA("Script") or obj:IsA("LocalScript") or obj:IsA("ModuleScript")
+        or obj:IsA("BodyMover") or obj:IsA("Sound") or obj:IsA("ForceField") then
+            pcall(function() obj:Destroy() end)
+        end
+    end
+
+    local fakeRoot = fakeModel:FindFirstChild("HumanoidRootPart")
+        or fakeModel.PrimaryPart
+        or fakeModel:FindFirstChildWhichIsA("BasePart", true)
+    if not fakeRoot then
+        warn("[SkinSwap] The model has no root part")
+        fakeModel:Destroy() fakeModel = nil
+        return
+    end
+
+    -- 4. EVERYTHING ANCHORED and NON-COLLIDABLE + instant reset via signals
+    local allFakeParts = {}
+    local function neutralizePart(obj)
+        pcall(function()
+            obj.Anchored = true
+            obj.CanCollide = false
+            obj.CanQuery = false
+            obj.CanTouch = false
+            obj.Massless = true
+            obj.AssemblyLinearVelocity = Vector3.zero
+            obj.AssemblyAngularVelocity = Vector3.zero
+        end)
+        table.insert(collisionConns, obj:GetPropertyChangedSignal("CanCollide"):Connect(function()
+            if obj.CanCollide then obj.CanCollide = false end
+        end))
+        table.insert(collisionConns, obj:GetPropertyChangedSignal("Anchored"):Connect(function()
+            if not obj.Anchored then obj.Anchored = true end
+        end))
+    end
+    for _, obj in ipairs(fakeModel:GetDescendants()) do
+        if obj:IsA("BasePart") then
+            neutralizePart(obj)
+            pcall(function()
+                if isLiveClone and obj.Transparency >= 1 and obj.Name ~= "HumanoidRootPart" then
+                    obj.Transparency = 0
+                end
+            end)
+            table.insert(allFakeParts, obj)
+        end
+    end
+
+    -- 5. Collect the fake model's joints (for accessories and unmatched parts)
+    local jointDefs = {}
+    for _, obj in ipairs(fakeModel:GetDescendants()) do
+        if (obj:IsA("Motor6D") or obj:IsA("Weld") or obj:IsA("ManualWeld"))
+        and obj.Part0 and obj.Part1 and obj.Part0 ~= obj.Part1 then
+            table.insert(jointDefs, {
+                p0 = obj.Part0,
+                p1 = obj.Part1,
+                C0 = obj.C0,
+                C1 = obj.C1,
+            })
+            if obj:IsA("Motor6D") then
+                pcall(function() obj.Transform = CFrame.new() end)
+            end
+        end
+    end
+
+    -- 6. Joint solve order (BFS from the root, computed once)
+    local jointOrder = {}
+    do
+        local known = { [fakeRoot] = true }
+        local pending = table.clone(jointDefs)
+        for _ = 1, #pending do
+            local progressed = false
+            for i = #pending, 1, -1 do
+                local jd = pending[i]
+                if known[jd.p0] and not known[jd.p1] then
+                    table.insert(jointOrder, { jd = jd, solveP1 = true })
+                    known[jd.p1] = true
+                    table.remove(pending, i)
+                    progressed = true
+                elseif known[jd.p1] and not known[jd.p0] then
+                    table.insert(jointOrder, { jd = jd, solveP1 = false })
+                    known[jd.p0] = true
+                    table.remove(pending, i)
+                    progressed = true
+                end
+            end
+            if not progressed then break end
+        end
+    end
+
+    -- unreachable parts follow the root with their cloned offset
+    local reachable = { [fakeRoot] = true }
+    for _, step in ipairs(jointOrder) do
+        reachable[step.solveP1 and step.jd.p1 or step.jd.p0] = true
+    end
+    local rigidParts = {}
+    local baseCF = fakeRoot.CFrame
+    for _, obj in ipairs(fakeModel:GetDescendants()) do
+        if obj:IsA("BasePart") and obj ~= fakeRoot and not reachable[obj] then
+            table.insert(rigidParts, {
+                part = obj,
+                rootOffset = baseCF:ToObjectSpace(obj.CFrame),
+            })
+        end
+    end
+
+    -- 7. CORE: direct part-to-part binding.
+    -- Compute bind poses of your character and the fake, find a "driver"
+    -- among your parts for each fake part (by name or via PART_NAME_MAP)
+    -- and store the offset. Every frame: fakePart = realPart.CFrame * offset.
+    -- This removes wrong arm bends and limbs sinking into the body.
+    local fakeBind = computeBindPose(fakeModel, fakeRoot)
+    local realBind = computeBindPose(myChar, myRoot)
+
+    local realPartsByName = {}
+    for _, obj in ipairs(myChar:GetChildren()) do
+        if obj:IsA("BasePart") and not realPartsByName[obj.Name] then
+            realPartsByName[obj.Name] = obj
+        end
+    end
+
+    local directDrives = {} -- { fakePart, realPart, offset }
+    local directCount = 0
+    for _, obj in ipairs(fakeModel:GetChildren()) do
+        if obj:IsA("BasePart") and fakeBind[obj] then
+            local driver = realPartsByName[obj.Name]
+            if not driver and PART_NAME_MAP[obj.Name] then
+                for _, candName in ipairs(PART_NAME_MAP[obj.Name]) do
+                    if realPartsByName[candName] then
+                        driver = realPartsByName[candName]
+                        break
+                    end
+                end
+            end
+            if driver and realBind[driver] then
+                table.insert(directDrives, {
+                    fakePart = obj,
+                    realPart = driver,
+                    offset = realBind[driver]:Inverse() * fakeBind[obj],
+                })
+                directCount += 1
+            end
+        end
+    end
+
+    -- 8. Height offset (only used as a fallback for unmatched kinematics)
+    local myGroundY = myRoot.Position.Y - (myHum.HipHeight + myRoot.Size.Y / 2)
+    local lowestRel = math.huge
+    for part, cf in pairs(fakeBind) do
+        if part:IsA("BasePart") and part.Parent
+        and not part:FindFirstAncestorOfClass("Accessory") then
+            local rel = cf.Position.Y - part.Size.Y / 2
+            if rel < lowestRel then lowestRel = rel end
+        end
+    end
+    if lowestRel == math.huge then lowestRel = -(myHum.HipHeight + myRoot.Size.Y / 2) end
+    local heightDY = (myGroundY - lowestRel) - myRoot.Position.Y
+
+    -- 9. Reference copies for the reanimator
+    accBackups = {}
+    for _, acc in ipairs(fakeModel:GetChildren()) do
+        if acc:IsA("Accessory") then
+            table.insert(accBackups, acc:Clone())
+        end
+    end
+    local fHead = fakeModel:FindFirstChild("Head")
+    local f = fHead and fHead:FindFirstChildOfClass("Decal")
+    faceBackup = f and f:Clone() or nil
+
+    -- 10. Frame: direct drives -> leftover kinematics (accessories) -> rigid parts
+    local function solveFrame(char, root)
+        local solved = {}
+
+        -- a) body parts follow your parts 1-to-1
+        for _, dr in ipairs(directDrives) do
+            if dr.fakePart.Parent and dr.realPart.Parent then
+                local cf = dr.realPart.CFrame * dr.offset
+                dr.fakePart.CFrame = cf
+                solved[dr.fakePart] = cf
+            end
+        end
+
+        -- b) root fallback if no pair was found
+        if not solved[fakeRoot] and fakeRoot.Parent then
+            local cf = root.CFrame + Vector3.new(0, heightDY, 0)
+            fakeRoot.CFrame = cf
+            solved[fakeRoot] = cf
+        end
+
+        -- c) kinematics for unmatched parts (accessories etc.)
+        for _, step in ipairs(jointOrder) do
+            local jd = step.jd
+            if step.solveP1 then
+                if not solved[jd.p1] then
+                    local base = solved[jd.p0]
+                    if base and jd.p1.Parent then
+                        local cf = base * jd.C0 * jd.C1:Inverse()
+                        jd.p1.CFrame = cf
+                        solved[jd.p1] = cf
+                    end
+                end
+            else
+                if not solved[jd.p0] then
+                    local base = solved[jd.p1]
+                    if base and jd.p0.Parent then
+                        local cf = base * jd.C1 * jd.C0:Inverse()
+                        jd.p0.CFrame = cf
+                        solved[jd.p0] = cf
+                    end
+                end
+            end
+        end
+
+        -- d) jointless parts follow the root
+        local rootCF = solved[fakeRoot]
+        if rootCF then
+            for _, rp in ipairs(rigidParts) do
+                if rp.part.Parent and not solved[rp.part] then
+                    rp.part.CFrame = rootCF * rp.rootOffset
+                end
+            end
+        end
+
+        -- e) safety net: keep collisions off every frame
+        for _, p in ipairs(allFakeParts) do
+            if p.Parent and (p.CanCollide or p.CanQuery or p.CanTouch or not p.Anchored) then
+                p.Anchored = true
+                p.CanCollide = false
+                p.CanQuery = false
+                p.CanTouch = false
+            end
+        end
+    end
+
+    -- 11. Show the fake, then hide yourself
+    fakeModel.Parent = workspace
+
+    if fakeHum and fakeHum.Parent then
+        pcall(function()
+            fakeHum.EvaluateStateMachine = false
+            fakeHum.PlatformStand = true
+            fakeHum:ChangeState(Enum.HumanoidStateType.Physics)
+        end)
+    end
+    for _, p in ipairs(allFakeParts) do
+        pcall(function()
+            p.Anchored = true
+            p.CanCollide = false
+            p.CanQuery = false
+            p.CanTouch = false
+        end)
+    end
+
+    local okFirstFrame = pcall(function() solveFrame(myChar, myRoot) end)
+    if not okFirstFrame then
+        warn("[SkinSwap] Positioning error, aborting (you stay visible)")
+        fakeModel:Destroy() fakeModel = nil
+        return
+    end
+
+    hideRealCharacter(myChar)
+
+    ancestryConn = fakeModel.AncestryChanged:Connect(function(_, parent)
+        if parent == nil then
+            warn("[SkinSwap] Fake model was removed by the game — restoring your skin")
+            removeDisguise()
+        end
+    end)
+
+    -- 12. Sync every frame AFTER the camera/character update
+    local errorCount = 0
+    pcall(function() RunService:UnbindFromRenderStep(SYNC_BIND_NAME) end)
+    RunService:BindToRenderStep(SYNC_BIND_NAME, Enum.RenderPriority.Camera.Value + 1, function()
+        local char = LocalPlayer.Character
+        if not (char and char.Parent and fakeModel and fakeModel.Parent) then return end
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+
+        local ok = pcall(function() solveFrame(char, root) end)
+        if ok then
+            errorCount = 0
+        else
+            errorCount += 1
+            if errorCount > 30 then
+                warn("[SkinSwap] Sync broke — restoring your skin")
+                removeDisguise()
+            end
+        end
+    end)
+    syncBound = true
+
+    print("[SkinSwap] === DIAGNOSTICS ===")
+    print("[SkinSwap] source: " .. modelSource .. " | live clone: " .. tostring(isLiveClone))
+    print("[SkinSwap] direct part bindings: " .. directCount .. " | joints: " .. #jointDefs .. " | root-followers: " .. #rigidParts)
+    print("[SkinSwap] accessories: " .. countAccessories(fakeModel)
+        .. " | clothing: " .. tostring(hasClothing(fakeModel))
+        .. " | face: " .. tostring(faceBackup ~= nil))
+    if directCount == 0 then
+        warn("[SkinSwap] No parts matched — the model will follow the root in a neutral pose")
+    end
+end
+
+-- Respawn / death / accessory reanimator ----------------------------------
+LocalPlayer.CharacterAdded:Connect(function()
+    removeDisguise()
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if fakeModel and fakeModel.Parent then
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not char or not char.Parent or (hum and hum.Health <= 0) then
+                removeDisguise()
+            else
+                if faceBackup then
+                    local head = fakeModel:FindFirstChild("Head")
+                    if head and not head:FindFirstChildOfClass("Decal") then
+                        pcall(function() faceBackup:Clone().Parent = head end)
+                    end
+                end
+            end
+        elseif fakeModel and not fakeModel.Parent then
+            removeDisguise()
+        elseif next(hiddenObjects) ~= nil then
+            unhideRealCharacter()
+        end
+    end
+end)
+
+-- UI ------------------------------------------------------------------------
+local oldGui = CoreGui:FindFirstChild("SkinSwapGui")
+if oldGui then oldGui:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "SkinSwapGui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = CoreGui
+
+local Frame = Instance.new("Frame")
+Frame.Size = UDim2.new(0, 220, 0, 180)
+Frame.Position = UDim2.new(0.5, -110, 0.4, -90)
+Frame.BackgroundColor3 = Color3.fromRGB(35, 35, 40)
+Frame.Active = true
+Frame.ClipsDescendants = true
+Frame.Parent = ScreenGui
+
+local FrameCorner = Instance.new("UICorner")
+FrameCorner.CornerRadius = UDim.new(0, 8)
+FrameCorner.Parent = Frame
+
+-- Title bar with minimize (—) and close (X) buttons
+local TitleBar = Instance.new("Frame")
+TitleBar.Size = UDim2.new(1, 0, 0, 28)
+TitleBar.Position = UDim2.new(0, 0, 0, 0)
+TitleBar.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+TitleBar.Parent = Frame
+
+local TitleBarCorner = Instance.new("UICorner")
+TitleBarCorner.CornerRadius = UDim.new(0, 8)
+TitleBarCorner.Parent = TitleBar
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -64, 1, 0)
+Title.Position = UDim2.new(0, 8, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "SkinSwap"
+Title.TextColor3 = Color3.new(1, 1, 1)
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Font = Enum.Font.SourceSansBold
+Title.TextSize = 16
+Title.Parent = TitleBar
+
+local MinimizeBtn = Instance.new("TextButton")
+MinimizeBtn.Size = UDim2.new(0, 24, 0, 24)
+MinimizeBtn.Position = UDim2.new(1, -54, 0, 2)
+MinimizeBtn.Text = "—"
+MinimizeBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 60)
+MinimizeBtn.TextColor3 = Color3.new(1, 1, 1)
+MinimizeBtn.Font = Enum.Font.SourceSansBold
+MinimizeBtn.TextSize = 14
+MinimizeBtn.Parent = TitleBar
+
+local MinCorner = Instance.new("UICorner")
+MinCorner.CornerRadius = UDim.new(0, 5)
+MinCorner.Parent = MinimizeBtn
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 24, 0, 24)
+CloseBtn.Position = UDim2.new(1, -27, 0, 2)
+CloseBtn.Text = "X"
+CloseBtn.BackgroundColor3 = Color3.fromRGB(170, 50, 50)
+CloseBtn.TextColor3 = Color3.new(1, 1, 1)
+CloseBtn.Font = Enum.Font.SourceSansBold
+CloseBtn.TextSize = 14
+CloseBtn.Parent = TitleBar
+
+local CloseCorner = Instance.new("UICorner")
+CloseCorner.CornerRadius = UDim.new(0, 5)
+CloseCorner.Parent = CloseBtn
+
+-- Dragging (via the title bar and the frame body)
+local dragging, dragStart, startPos = false, nil, nil
+local function beginDrag(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+    or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = Frame.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end
+TitleBar.InputBegan:Connect(beginDrag)
+Frame.InputBegan:Connect(beginDrag)
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+    or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        Frame.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+
+-- Content (hidden when minimized)
+local Content = Instance.new("Frame")
+Content.Size = UDim2.new(1, 0, 1, -28)
+Content.Position = UDim2.new(0, 0, 0, 28)
+Content.BackgroundTransparency = 1
+Content.Parent = Frame
+
+local Input = Instance.new("TextBox")
+Input.Size = UDim2.new(0.9, 0, 0, 34)
+Input.Position = UDim2.new(0.05, 0, 0, 8)
+Input.PlaceholderText = "Enter username..."
+Input.BackgroundColor3 = Color3.fromRGB(50, 50, 55)
+Input.TextColor3 = Color3.new(1, 1, 1)
+Input.ClearTextOnFocus = false
+Input.Parent = Content
+
+local InputCorner = Instance.new("UICorner")
+InputCorner.CornerRadius = UDim.new(0, 5)
+InputCorner.Parent = Input
+
+local Btn = Instance.new("TextButton")
+Btn.Size = UDim2.new(0.9, 0, 0, 38)
+Btn.Position = UDim2.new(0.05, 0, 0, 50)
+Btn.Text = "Copy Skin"
+Btn.BackgroundColor3 = Color3.fromRGB(0, 150, 90)
+Btn.TextColor3 = Color3.new(1, 1, 1)
+Btn.Parent = Content
+
+local BtnCorner = Instance.new("UICorner")
+BtnCorner.CornerRadius = UDim.new(0, 5)
+BtnCorner.Parent = Btn
+
+local ResetBtn = Instance.new("TextButton")
+ResetBtn.Size = UDim2.new(0.9, 0, 0, 32)
+ResetBtn.Position = UDim2.new(0.05, 0, 0, 96)
+ResetBtn.Text = "Restore My Skin"
+ResetBtn.BackgroundColor3 = Color3.fromRGB(120, 60, 60)
+ResetBtn.TextColor3 = Color3.new(1, 1, 1)
+ResetBtn.Parent = Content
+
+local ResetCorner = Instance.new("UICorner")
+ResetCorner.CornerRadius = UDim.new(0, 5)
+ResetCorner.Parent = ResetBtn
+
+-- Minimize: collapse the frame down to just the title bar
+local minimized = false
+local FULL_SIZE = UDim2.new(0, 220, 0, 180)
+local MIN_SIZE = UDim2.new(0, 220, 0, 28)
+MinimizeBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    Content.Visible = not minimized
+    Frame.Size = minimized and MIN_SIZE or FULL_SIZE
+    MinimizeBtn.Text = minimized and "+" or "—"
+end)
+
+-- Close: restore your skin and fully remove the GUI
+CloseBtn.MouseButton1Click:Connect(function()
+    removeDisguise()
+    ScreenGui:Destroy()
+    print("[SkinSwap] GUI closed and skin restored.")
+end)
+
+Btn.MouseButton1Click:Connect(function()
+    if Input.Text ~= "" then
+        execute_universal_copy(Input.Text)
+    end
+end)
+
+ResetBtn.MouseButton1Click:Connect(function()
+    removeDisguise()
+    print("[SkinSwap] Your own skin has been restored.")
+end)
+
+print("[SkinSwap] Ready. v37: full English translation + minimize/close buttons in the title bar")

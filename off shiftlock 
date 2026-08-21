@@ -1,0 +1,156 @@
+task.wait(1)
+
+-- ==========================================
+-- ⚙️ НАСТРОЙКИ ПЛАВНОСТИ
+-- ==========================================
+local TURN_SMOOTHNESS = 12 -- Скорость поворота (5 = очень медленно, 15 = быстро, 25 = почти мгновенно)
+-- ==========================================
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+
+-- Защита UI
+local uiParent = (gethui and gethui()) or game:GetService("CoreGui")
+if uiParent:FindFirstChild("MoveDirLockUI") then
+    uiParent.MoveDirLockUI:Destroy()
+end
+
+-- Создание интерфейса
+local gui = Instance.new("ScreenGui")
+gui.Name = "MoveDirLockUI"
+gui.ResetOnSpawn = false
+gui.Parent = uiParent
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 120, 0, 45)
+btn.Position = UDim2.new(0, 20, 0, 100)
+btn.BackgroundColor3 = Color3.fromRGB(150, 30, 30)
+btn.Text = "Move Lock: OFF"
+btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 14
+btn.Parent = gui
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+-- ==========================================
+-- 🖱️ ПЕРЕТАСКИВАНИЕ
+-- ==========================================
+local dragging = false
+local dragInput = nil
+local dragStart = nil
+local startPos = nil
+local moved = false
+
+btn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = btn.Position
+        moved = false
+        dragInput = input
+        
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+                dragInput = nil
+            end
+        end)
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then
+        local delta = input.Position - dragStart
+        if delta.Magnitude > 10 then
+            moved = true
+        end
+        btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+
+-- ==========================================
+-- 🎮 ЛОГИКА ПЛАВНОГО ПОВОРОТА
+-- ==========================================
+local isLocking = false
+
+local function forceMoveDirection(dt)
+    if not isLocking then return end
+    
+    local char = player.Character
+    if not char then return end
+    
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    
+    if not hrp or not hum or hum.Health <= 0 then return end
+
+    -- Отключаем авто-поворот игры
+    if hum.AutoRotate ~= false then
+        hum.AutoRotate = false
+    end
+    
+    local moveDir = hum.MoveDirection
+    
+    -- Поворачиваем только если мы двигаемся
+    if moveDir.Magnitude > 0.1 then
+        -- Обрезаем ось Y, чтобы персонаж не наклонялся вниз/вверх
+        local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+        
+        if flatDir.Magnitude > 0.1 then
+            -- Целевой CFrame: смотрим в направлении движения, стоя на текущей позиции
+            local targetCF = CFrame.lookAt(hrp.Position, hrp.Position + flatDir)
+            
+            -- Вычисляем коэффициент плавности (зависит от FPS)
+            local alpha = math.clamp(TURN_SMOOTHNESS * dt, 0, 1)
+            
+            -- Плавно поворачиваем персонажа к цели (Lerp)
+            hrp.CFrame = hrp.CFrame:Lerp(targetCF, alpha)
+        end
+    end
+end
+
+-- Передаем dt (delta time) в функцию для плавности на любом FPS
+RunService:BindToRenderStep("MoveDirectionLock", Enum.RenderPriority.Camera.Value + 1500, function(dt)
+    forceMoveDirection(dt)
+end)
+
+-- Функция включения/выключения
+local function toggleLock()
+    isLocking = not isLocking
+    
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    
+    if isLocking then
+        btn.Text = "Move Lock: ON"
+        btn.BackgroundColor3 = Color3.fromRGB(30, 150, 60)
+        if hum then hum.AutoRotate = false end
+    else
+        btn.Text = "Move Lock: OFF"
+        btn.BackgroundColor3 = Color3.fromRGB(150, 30, 30)
+        if hum then hum.AutoRotate = true end
+    end
+end
+
+btn.Activated:Connect(function()
+    if moved then 
+        moved = false 
+        return 
+    end
+    toggleLock()
+end)
+
+-- Возвращаем авто-поворот при респавне
+player.CharacterAdded:Connect(function(newChar)
+    task.wait(0.5)
+    if isLocking then
+        local hum = newChar:FindFirstChildOfClass("Humanoid")
+        if hum then hum.AutoRotate = false end
+    end
+end)
+
+print("✅ Smooth Move Direction Lock загружен!")

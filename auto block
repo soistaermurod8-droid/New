@@ -1,0 +1,677 @@
+-- Auto-Block v30: блок по анимации/дэшу, без авто-поворота к игроку
+if _G.__AutoBlockCleanup then pcall(_G.__AutoBlockCleanup) end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local lp = Players.LocalPlayer
+
+-- ===== Настройки =====
+local CLOSE_RADIUS = 22
+local FAR_RADIUS = 30
+
+local BLOCK_TIME_CLOSE = 0.1
+local BLOCK_TIME_FAR = 0.1
+local BLOCK_REARM_GAP = 0
+
+-- ===== Автоатака после блока =====
+local AUTO_ATTACK = true
+local ATTACK_RADIUS = 9
+local ATTACK_COOLDOWN = 3.0
+local ATTACK_LOCKOUT = 1.0
+local ATTACK_DELAY = 0.2
+
+-- ===== Агрессивный блок на близких дистанциях =====
+local AGGRESSIVE_BLOCK_RADIUS = 16
+
+-- Авто-поворот удалён намеренно: скрипт больше не меняет Humanoid.AutoRotate,
+-- HumanoidRootPart.CFrame или CurrentCamera.CFrame.
+
+-- ===== Детект дэша =====
+local DASH_RADIUS = 30
+local DASH_SPEED_MIN = 34
+local DASH_MULT = 1.9
+local DASH_ACCEL_MIN = 55
+local DASH_CLOSING_MIN = 18
+
+-- ===== Анимации =====
+local SELF_LEARN = false
+local STRICT_PRIORITY = false
+local MAX_ATTACK_LENGTH = 3.5
+
+local WATCHDOG_INTERVAL = 1
+local IGNORE_TEAMMATES = true
+local DRAG_THRESHOLD = 8
+local HOTKEY = Enum.KeyCode.B
+
+local IGNORE_KEYWORDS = {
+    "jump", "fall", "freefall", "climb", "run", "walk", "idle", "sprint",
+    "block", "guard", "parry", "stun", "death", "die", "emote", "spawn", "land",
+    "hit", "hurt", "damage", "stagger", "flinch", "recoil", "knockback", "ragdoll",
+    "impact", "reaction", "struck", "beaten", "punished", "counterhit", "break",
+    "stumble", "staggered", "flinched", "recoiled", "knocked", "stunned",
+}
+local DASH_KEYWORDS = { "dash", "dodge", "roll", "lunge", "rush", "blink", "step", "charge" }
+
+-- ===== Remote блока =====
+local blockEvent, remoteMissing = nil, false
+do
+    local ok, result = pcall(function()
+        return ReplicatedStorage:WaitForChild("Remotes", 15)
+            :WaitForChild("game", 15)
+            :WaitForChild("action", 15)
+            :WaitForChild("block", 15)
+    end)
+
+    if ok and result then
+        blockEvent = result
+    else
+        remoteMissing = true
+        warn("[AutoBlock] Remote 'block' не найден")
+    end
+end
+
+-- ===== Remote атаки =====
+local attackEvent = nil
+do
+    local paths = {
+        { "Remotes", "game", "action", "mouse1" },
+        { "Remotes", "game", "action", "attack" },
+        { "Remotes", "game", "action", "punch" },
+        { "Remotes", "game", "action", "hit" },
+        { "Remotes", "game", "action", "swing" },
+        { "Remotes", "game", "action", "strike" },
+        { "Remotes", "game", "action", "slash" },
+        { "Remotes", "game", "action", "combo" },
+        { "Remotes", "game", "action", "melee" },
+    }
+
+    for _, path in ipairs(paths) do
+        local ok, result = pcall(function()
+            local current = ReplicatedStorage
+            for _, name in ipairs(path) do
+                current = current:WaitForChild(name, 2)
+                if not current then return nil end
+            end
+            return current
+        end)
+
+        if ok and result and result:IsA("RemoteEvent") then
+            attackEvent = result
+            break
+        end
+    end
+
+    if attackEvent then
+        print("[AutoBlock] Remote атаки найден: " .. attackEvent:GetFullName())
+    else
+        warn("[AutoBlock] Remote атаки не найден — автоатака не будет работать")
+    end
+end
+
+-- ===== Состояние =====
+local enabled, isBlocking = false, false
+local blockUntil, rearmAt = 0, 0
+local calibrated, calibrating = false, false
+local hooks, IGNORE_IDS = {}, {}
+local stats = {}
+local lastAttackTime = 0
+local attackLockoutUntil = 0
+local pendingAttack = false
+local pendingAttackTime = 0
+local selfLearnConn, watchdogConn, myDiedConn, scanConn, relConn
+local globalConns = {}
+
+local function now()
+    return os.clock()
+end
+
+local function keep(c)
+    if c then table.insert(globalConns, c) end
+    return c
+end
+
+-- ===== GUI =====
+local guiParent = lp:FindFirstChild("PlayerGui")
+if not guiParent then
+    repeat task.wait(0.25) until lp:FindFirstChild("PlayerGui")
+    guiParent = lp.PlayerGui
+end
+
+local oldGui = guiParent:FindFirstChild("AutoBlockGUI")
+if oldGui then oldGui:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "AutoBlockGUI"
+sg.ResetOnSpawn = false
+sg.IgnoreGuiInset = true
+sg.ZIndexBehavior = Enum.ZIndexBehavior.Global
+sg.DisplayOrder = 999
+sg.Parent = guiParent
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 130, 0, 40)
+btn.Position = UDim2.new(0, 8, 0, 8)
+btn.BackgroundColor3 = Color3.fromRGB(40, 80, 160)
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 14
+btn.BorderSizePixel = 0
+btn.Active = true
+btn.Selectable = true
+btn.AutoButtonColor = true
+btn.ZIndex = 999
+btn.Text = remoteMissing and "Нет ремота" or "Block: OFF"
+if remoteMissing then btn.BackgroundColor3 = Color3.fromRGB(120, 20, 20) end
+btn.Parent = sg
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+
+do
+    local pressInput, moved, pressStart, startPos
+
+    keep(btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            pressInput, moved, pressStart, startPos = input, false, input.Position, btn.Position
+        end
+    end))
+
+    keep(UserInputService.InputChanged:Connect(function(input)
+        if not pressInput or not pressStart then return end
+        if pressInput.UserInputType == Enum.UserInputType.Touch then
+            if input ~= pressInput then return end
+        elseif input.UserInputType ~= Enum.UserInputType.MouseMovement then
+            return
+        end
+
+        local delta = input.Position - pressStart
+        if not moved and delta.Magnitude < DRAG_THRESHOLD then return end
+        moved = true
+        btn.Position = UDim2.new(
+            startPos.X.Scale,
+            startPos.X.Offset + delta.X,
+            startPos.Y.Scale,
+            startPos.Y.Offset + delta.Y
+        )
+    end))
+
+    keep(UserInputService.InputEnded:Connect(function(input)
+        if not pressInput then return end
+        if input == pressInput
+            or input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            pressInput, pressStart = nil, nil
+        end
+    end))
+
+    keep(btn.MouseButton1Click:Connect(function()
+        if moved then
+            moved = false
+            return
+        end
+        if _G.__AutoBlockToggle then _G.__AutoBlockToggle() end
+    end))
+end
+
+keep(UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.KeyCode == HOTKEY and _G.__AutoBlockToggle then _G.__AutoBlockToggle() end
+end))
+
+-- ===== Утилиты =====
+local function getMyChar() return lp.Character end
+local function getMyHRP()
+    local c = getMyChar()
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function getMyHum()
+    local c = getMyChar()
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+local function getMyAnimator()
+    local hum = getMyHum()
+    return hum and hum:FindFirstChildOfClass("Animator")
+end
+local function isTeammate(plr)
+    if not IGNORE_TEAMMATES then return false end
+    if not plr.Team or not lp.Team then return false end
+    return plr.Team == lp.Team
+end
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+local function myVelocity()
+    local hrp = getMyHRP()
+    return hrp and flat(hrp.AssemblyLinearVelocity) or Vector3.zero
+end
+local function distanceTo(char)
+    local myHRP = getMyHRP()
+    if not myHRP or not char then return math.huge end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return math.huge end
+    return (hrp.Position - myHRP.Position).Magnitude
+end
+local function safeFireServer(event, ...)
+    if event and event:IsA("RemoteEvent") then
+        pcall(function(...) event:FireServer(...) end, ...)
+    end
+end
+local function holdFor(dist)
+    if dist and dist <= CLOSE_RADIUS then return BLOCK_TIME_CLOSE end
+    return BLOCK_TIME_FAR
+end
+
+-- ===== Автоатака =====
+local function tryAttack()
+    if not AUTO_ATTACK or not attackEvent or not enabled or isBlocking then return end
+
+    local t = now()
+    if t < attackLockoutUntil then return end
+    if t - lastAttackTime < ATTACK_COOLDOWN then return end
+
+    local myHRP = getMyHRP()
+    if not myHRP then return end
+    local myPos = myHRP.Position
+
+    local hasTarget = false
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= lp and not isTeammate(plr) then
+            local char = plr.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 and (hrp.Position - myPos).Magnitude <= ATTACK_RADIUS then
+                hasTarget = true
+                break
+            end
+        end
+    end
+
+    if not hasTarget then return end
+
+    lastAttackTime = t
+    attackLockoutUntil = t + ATTACK_LOCKOUT
+    safeFireServer(attackEvent, true, time())
+end
+
+local function scheduleAttack()
+    if pendingAttack then return end
+    pendingAttack = true
+    pendingAttackTime = now()
+    task.delay(ATTACK_DELAY, function()
+        pendingAttack = false
+        if enabled then tryAttack() end
+    end)
+end
+
+-- ===== Блок =====
+local function releaseBlock()
+    if isBlocking then
+        isBlocking = false
+        safeFireServer(blockEvent, false)
+        rearmAt = now() + BLOCK_REARM_GAP
+    end
+    blockUntil = 0
+end
+
+local function pressBlock(dist)
+    if remoteMissing then return end
+    local t = now()
+
+    if t < rearmAt then return end
+
+    if isBlocking then
+        blockUntil = t + holdFor(dist)
+        return
+    end
+
+    isBlocking = true
+    blockUntil = t + holdFor(dist)
+    safeFireServer(blockEvent, true)
+end
+
+local function forceRelease()
+    releaseBlock()
+    rearmAt = 0
+end
+
+-- ===== Калибровка =====
+local function calibrateBlock()
+    if remoteMissing then return false end
+    local animator = getMyAnimator()
+    if not animator then return false end
+
+    local counts, current = {}, {}
+    local conn = animator.AnimationPlayed:Connect(function(track)
+        local id = track.Animation and track.Animation.AnimationId
+        if id and not current[id] then
+            current[id] = true
+            counts[id] = (counts[id] or 0) + 1
+        end
+    end)
+
+    for i = 1, 3 do
+        current = {}
+        safeFireServer(blockEvent, true)
+        task.wait(i == 3 and 0.6 or 0.2)
+        safeFireServer(blockEvent, false)
+        task.wait(0.2)
+    end
+
+    conn:Disconnect()
+    for id, n in pairs(counts) do
+        if n >= 2 then IGNORE_IDS[id] = true end
+    end
+    isBlocking, blockUntil = false, 0
+    return true
+end
+
+local function attachSelfLearner()
+    if selfLearnConn then selfLearnConn:Disconnect(); selfLearnConn = nil end
+    if remoteMissing or not SELF_LEARN then return end
+    local animator = getMyAnimator()
+    if not animator then return end
+    selfLearnConn = animator.AnimationPlayed:Connect(function(track)
+        if not isBlocking then return end
+        local id = track.Animation and track.Animation.AnimationId
+        if id and not IGNORE_IDS[id] then IGNORE_IDS[id] = true end
+    end)
+end
+
+-- ===== Распознавание =====
+local function isActionPriority(p)
+    return p == Enum.AnimationPriority.Action
+        or p == Enum.AnimationPriority.Action2
+        or p == Enum.AnimationPriority.Action3
+        or p == Enum.AnimationPriority.Action4
+end
+local function nameHasKeyword(track, list)
+    local name = track and track.Name
+    if not name then return false end
+    local low = string.lower(name)
+    for _, kw in ipairs(list) do
+        if string.find(low, kw, 1, true) then return true end
+    end
+    return false
+end
+local function isStunnedOrRagdoll(char)
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    local st = hum:GetState()
+    return st == Enum.HumanoidStateType.Ragdoll
+        or st == Enum.HumanoidStateType.Dead
+        or st == Enum.HumanoidStateType.FallingDown
+        or st == Enum.HumanoidStateType.Physics
+end
+local function targetIsAirborne(char)
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    local st = hum:GetState()
+    return st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Freefall
+end
+local function isAttackAnimation(track, char)
+    if not track then return false end
+    local id = track.Animation and track.Animation.AnimationId
+    if id and IGNORE_IDS[id] then return false end
+    if nameHasKeyword(track, IGNORE_KEYWORDS) then return false end
+    if track.Looped then return false end
+    if STRICT_PRIORITY and not isActionPriority(track.Priority) then return false end
+    if targetIsAirborne(char) or isStunnedOrRagdoll(char) then return false end
+    local len = track.Length
+    if len and len > 0 and len > MAX_ATTACK_LENGTH then return false end
+    return true
+end
+local function isAggressiveBlockAnimation(track, char)
+    if not track then return false end
+    if track.Looped then return false end
+    if nameHasKeyword(track, IGNORE_KEYWORDS) then return false end
+    if isStunnedOrRagdoll(char) or targetIsAirborne(char) then return false end
+    return true
+end
+
+-- ===== Сканер: дэш =====
+local function scan()
+    if not enabled or calibrating or remoteMissing then return end
+    local myHRP = getMyHRP()
+    if not myHRP then return end
+    local myPos, myVel = myHRP.Position, myVelocity()
+    local t = now()
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= lp and not isTeammate(plr) then
+            local char = plr.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local vel = flat(hrp.AssemblyLinearVelocity)
+                local speed = vel.Magnitude
+                local rel = vel - myVel
+                local dist = (hrp.Position - myPos).Magnitude
+                local toMe = myPos - hrp.Position
+                local closing = 0
+                if toMe.Magnitude > 0.1 then closing = rel:Dot(toMe.Unit) end
+
+                local st = stats[plr]
+                if not st then
+                    st = { lastT = t, lastSpeed = speed }
+                    stats[plr] = st
+                end
+                local dt = math.max(t - st.lastT, 1 / 240)
+                local accel = (speed - st.lastSpeed) / dt
+                st.lastT, st.lastSpeed = t, speed
+                if speed > 4 and speed < 30 then
+                    st.base = st.base and (st.base * 0.94 + speed * 0.06) or speed
+                end
+                local dashSpeed = math.max(DASH_SPEED_MIN, (st.base or 16) * DASH_MULT)
+
+                if dist <= DASH_RADIUS and speed >= dashSpeed
+                    and accel >= DASH_ACCEL_MIN and closing >= DASH_CLOSING_MIN then
+                    pressBlock(dist)
+                end
+            end
+        end
+    end
+end
+
+-- ===== Цикл: снятие блока + атака =====
+local function releaseLoop()
+    if remoteMissing then return end
+    local t = now()
+
+    if pendingAttack and t - pendingAttackTime > 3.0 then
+        pendingAttack = false
+    end
+
+    if isBlocking and t >= blockUntil then
+        releaseBlock()
+        scheduleAttack()
+    end
+end
+
+-- ===== Блок по анимации =====
+local function onAnimation(plr, track)
+    if not enabled or calibrating or remoteMissing then return end
+    if plr == lp or isTeammate(plr) then return end
+    local char = plr.Character
+    if not char or isStunnedOrRagdoll(char) then return end
+
+    local dist = distanceTo(char)
+    if dist > math.max(FAR_RADIUS, DASH_RADIUS) then return end
+
+    if dist <= AGGRESSIVE_BLOCK_RADIUS and isAggressiveBlockAnimation(track, char) then
+        pressBlock(dist)
+        return
+    end
+
+    local isDash = nameHasKeyword(track, DASH_KEYWORDS)
+    local isAttack = isAttackAnimation(track, char)
+    if not isDash and not isAttack then return end
+
+    pressBlock(dist)
+end
+
+-- ===== Хуки =====
+local function attachAnimator(plr, animator)
+    if not animator then return end
+    local h = hooks[plr]
+    if not h then h = {}; hooks[plr] = h end
+    if h.animator == animator and h.animConn and h.animConn.Connected then return end
+    if h.animConn then h.animConn:Disconnect(); h.animConn = nil end
+    h.animator = animator
+    h.animConn = animator.AnimationPlayed:Connect(function(track) onAnimation(plr, track) end)
+end
+
+local function trackPlayer(plr)
+    if plr == lp then return end
+    local h = hooks[plr]
+    if not h then h = {}; hooks[plr] = h end
+    if not h.charConn or not h.charConn.Connected then
+        h.charConn = plr.CharacterAdded:Connect(function(char)
+            task.wait(0.1)
+            local hum = char:WaitForChild("Humanoid", 5)
+            local animator = hum and hum:WaitForChild("Animator", 5)
+            if animator then attachAnimator(plr, animator) end
+        end)
+    end
+    if plr.Character then
+        local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+        local animator = hum and hum:FindFirstChildOfClass("Animator")
+        if animator then attachAnimator(plr, animator) end
+    end
+end
+
+local function untrackPlayer(plr)
+    stats[plr] = nil
+    local h = hooks[plr]
+    if not h then return end
+    if h.charConn then pcall(function() h.charConn:Disconnect() end) end
+    if h.animConn then pcall(function() h.animConn:Disconnect() end) end
+    hooks[plr] = nil
+end
+
+local function trackAll()
+    for _, plr in ipairs(Players:GetPlayers()) do trackPlayer(plr) end
+end
+
+-- ===== Циклы =====
+local function startLoops()
+    if remoteMissing then return end
+    if scanConn then scanConn:Disconnect() end
+    if relConn then relConn:Disconnect() end
+    if watchdogConn then watchdogConn:Disconnect() end
+
+    scanConn = RunService.Heartbeat:Connect(scan)
+    relConn = RunService.Heartbeat:Connect(releaseLoop)
+
+    local acc = 0
+    watchdogConn = RunService.Heartbeat:Connect(function(dt)
+        if not enabled then return end
+        acc = acc + dt
+        if acc >= WATCHDOG_INTERVAL then
+            acc = 0
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= lp then
+                    local h = hooks[plr]
+                    if not h or not h.animConn or not h.animConn.Connected
+                        or not h.animator or not h.animator.Parent then
+                        trackPlayer(plr)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+local function stopLoops()
+    for _, c in ipairs({ scanConn, relConn, watchdogConn }) do
+        if c then pcall(function() c:Disconnect() end) end
+    end
+    scanConn, relConn, watchdogConn = nil, nil, nil
+end
+
+-- ===== Смерть / респавн =====
+local function hookMyDeath()
+    if myDiedConn then myDiedConn:Disconnect() end
+    local hum = getMyHum()
+    if not hum then return end
+    myDiedConn = hum.Died:Connect(function()
+        releaseBlock()
+        pendingAttack = false
+        stats = {}
+        stopLoops()
+        if selfLearnConn then selfLearnConn:Disconnect(); selfLearnConn = nil end
+    end)
+end
+
+keep(Players.PlayerAdded:Connect(function(plr) if enabled then trackPlayer(plr) end end))
+keep(Players.PlayerRemoving:Connect(function(plr) untrackPlayer(plr) end))
+keep(lp.CharacterAdded:Connect(function()
+    task.wait(0.3)
+    isBlocking, blockUntil, rearmAt = false, 0, 0
+    lastAttackTime = 0
+    attackLockoutUntil = 0
+    pendingAttack = false
+    pendingAttackTime = 0
+    stats = {}
+    hookMyDeath()
+    if enabled then attachSelfLearner(); startLoops(); trackAll() end
+end))
+
+-- ===== Вкл/Выкл =====
+local function startTracking()
+    if remoteMissing then btn.Text = "Нет ремота"; return end
+    isBlocking, blockUntil, rearmAt = false, 0, 0
+    lastAttackTime = 0
+    attackLockoutUntil = 0
+    pendingAttack = false
+    pendingAttackTime = 0
+    stats = {}
+    hookMyDeath()
+    attachSelfLearner()
+    startLoops()
+    trackAll()
+    btn.Text = "Block: ON"
+    btn.BackgroundColor3 = Color3.fromRGB(30, 110, 30)
+end
+
+local function stopTracking()
+    stopLoops()
+    if selfLearnConn then selfLearnConn:Disconnect(); selfLearnConn = nil end
+    pendingAttack = false
+    pendingAttackTime = 0
+    stats = {}
+    for plr in pairs(hooks) do untrackPlayer(plr) end
+    forceRelease()
+    if not remoteMissing then
+        btn.Text = "Block: OFF"
+        btn.BackgroundColor3 = Color3.fromRGB(40, 80, 160)
+    end
+end
+
+_G.__AutoBlockToggle = function()
+    if calibrating or remoteMissing then return end
+    enabled = not enabled
+    if not enabled then stopTracking(); return end
+    if calibrated then startTracking(); return end
+
+    calibrating = true
+    btn.Text = "Калибровка..."
+    btn.BackgroundColor3 = Color3.fromRGB(150, 120, 20)
+    task.spawn(function()
+        local ok = calibrateBlock()
+        calibrating = false
+        calibrated = ok
+        if not enabled then stopTracking(); return end
+        startTracking()
+    end)
+end
+
+_G.__AutoBlockCleanup = function()
+    enabled, calibrating = false, false
+    stopTracking()
+    if myDiedConn then myDiedConn:Disconnect(); myDiedConn = nil end
+    for _, c in ipairs(globalConns) do pcall(function() c:Disconnect() end) end
+    globalConns = {}
+    if sg then sg:Destroy() end
+    _G.__AutoBlockToggle, _G.__AutoBlockCleanup = nil, nil
+end
+
+print("[AutoBlock] v30 — блок по анимации/дэшу, без авто-поворота")

@@ -1,0 +1,301 @@
+-- Block Spin v13: мультитач перетаскивание кнопки
+if _G.__BlockSpinCleanup then pcall(_G.__BlockSpinCleanup) end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local lp = Players.LocalPlayer
+
+-- ============================================
+-- НАСТРОЙКИ (меняй здесь)
+-- ============================================
+
+-- Кручение
+local SPIN_SPEED = 1800      -- скорость кручения (градусы в секунду)
+local SPIN_TIME  = 0.5       -- время кручения (сек)
+
+-- Блок
+local BLOCK_TIME = 0.1       -- время блока (сек)
+
+-- Прыжок
+local JUMP_DELAY = 0.5       -- задержка перед прыжком (сек)
+local JUMP_BOOST = 125       -- сила прыжка
+
+-- Управление
+local HOTKEY = Enum.KeyCode.F
+local DRAG_THRESHOLD = 8     -- сколько пикселей нужно сдвинуть чтобы считать перетаскиванием
+
+-- ============================================
+
+-- ===== Remote блока =====
+local blockEvent, remoteMissing = nil, false
+do
+    local ok, result = pcall(function()
+        return ReplicatedStorage:WaitForChild("Remotes", 15)
+            :WaitForChild("game", 15):WaitForChild("action", 15):WaitForChild("block", 15)
+    end)
+    if ok and result then blockEvent = result
+    else
+        remoteMissing = true
+        warn("[BlockSpin] Remote 'block' не найден")
+    end
+end
+
+-- ===== Состояние =====
+local busy = false
+local globalConns = {}
+local function keep(c) if c then table.insert(globalConns, c) end return c end
+
+-- ===== GUI =====
+local guiParent = lp:FindFirstChild("PlayerGui")
+if not guiParent then
+    repeat task.wait(0.25) until lp:FindFirstChild("PlayerGui")
+    guiParent = lp.PlayerGui
+end
+local oldGui = guiParent:FindFirstChild("BlockSpinGUI")
+if oldGui then oldGui:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "BlockSpinGUI"
+sg.ResetOnSpawn = false
+sg.IgnoreGuiInset = true
+sg.ZIndexBehavior = Enum.ZIndexBehavior.Global
+sg.DisplayOrder = 999
+sg.Parent = guiParent
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 120, 0, 50)
+btn.Position = UDim2.new(1, -130, 0.5, -25)
+btn.BackgroundColor3 = Color3.fromRGB(180, 60, 30)
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 16
+btn.BorderSizePixel = 0
+btn.Active = true
+btn.Selectable = true
+btn.AutoButtonColor = true
+btn.ZIndex = 999
+btn.Text = "BLOCK SPIN"
+btn.Parent = sg
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+
+-- ===== Мультитач перетаскивание кнопки =====
+do
+    local activeTouch = nil       -- текущий активный палец/курсор
+    local dragStart = nil
+    local startPos = nil
+    local moved = false
+
+    local function startDrag(input)
+        activeTouch = input
+        moved = false
+        dragStart = input.Position
+        startPos = btn.Position
+    end
+
+    local function endDrag(input)
+        if input == activeTouch then
+            activeTouch = nil
+            dragStart = nil
+            startPos = nil
+        end
+    end
+
+    -- Начало касания на кнопке
+    btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            
+            -- Если уже есть активный палец, переключаемся на новый
+            -- Это и есть "телепортация к другому пальцу"
+            startDrag(input)
+        end
+    end)
+
+    -- Движение пальца/курсора
+    UserInputService.InputChanged:Connect(function(input)
+        if not activeTouch then return end
+        
+        -- Обрабатываем только активный палец
+        if input ~= activeTouch then return end
+        
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch then
+            
+            local delta = input.Position - dragStart
+            
+            if not moved and delta.Magnitude < DRAG_THRESHOLD then
+                return
+            end
+            
+            moved = true
+            btn.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    -- Палец/курсор отпущен
+    UserInputService.InputEnded:Connect(function(input)
+        endDrag(input)
+    end)
+
+    -- Клик (если не было перетаскивания)
+    btn.MouseButton1Click:Connect(function()
+        if moved then
+            moved = false
+            return
+        end
+        doBlockSpin()
+    end)
+end
+
+-- ===== Утилиты =====
+local function getMyChar() return lp.Character end
+local function getMyHRP()
+    local c = getMyChar(); return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function getMyHum()
+    local c = getMyChar(); return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function safeFireServer(event, value)
+    if event then pcall(function() event:FireServer(value) end) end
+end
+
+-- ===== Проверка: персонаж на земле? =====
+local function isGrounded()
+    local hum = getMyHum()
+    if not hum then return false end
+    
+    local state = hum:GetState()
+    
+    if state == Enum.HumanoidStateType.Jumping
+        or state == Enum.HumanoidStateType.Freefall
+        or state == Enum.HumanoidStateType.FallingDown
+        or state == Enum.HumanoidStateType.Ragdoll
+        or state == Enum.HumanoidStateType.Physics
+    then
+        return false
+    end
+    
+    local hrp = getMyHRP()
+    if hrp then
+        local rayOrigin = hrp.Position
+        local rayDirection = Vector3.new(0, -3.5, 0)
+        local rayParams = RaycastParams.new()
+        rayParams.FilterDescendantsInstances = {lp.Character}
+        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+        
+        local result = Workspace:Raycast(rayOrigin, rayDirection, rayParams)
+        if not result then
+            return false
+        end
+    end
+    
+    return true
+end
+
+local function doBoostedJump()
+    local hum = getMyHum()
+    local hrp = getMyHRP()
+    if not hum then return end
+    
+    hum.Jump = true
+    
+    if hrp then
+        task.defer(function()
+            local vel = hrp.AssemblyLinearVelocity
+            hrp.AssemblyLinearVelocity = Vector3.new(
+                vel.X,
+                vel.Y + JUMP_BOOST,
+                vel.Z
+            )
+        end)
+    end
+end
+
+-- ===== Кручение =====
+local function doSpin(hrp, onComplete)
+    local totalAngle = math.rad(SPIN_SPEED * SPIN_TIME)
+    local startCF = hrp.CFrame
+    local elapsed = 0
+    
+    local conn
+    conn = RunService.RenderStepped:Connect(function(dt)
+        elapsed = elapsed + dt
+        local alpha = math.clamp(elapsed / SPIN_TIME, 0, 1)
+        local eased = alpha * alpha * (3 - 2 * alpha)
+        local angle = totalAngle * eased
+        hrp.CFrame = startCF * CFrame.Angles(0, angle, 0)
+        
+        if alpha >= 1 then
+            conn:Disconnect()
+            hrp.CFrame = startCF
+            if onComplete then onComplete() end
+        end
+    end)
+end
+
+-- ===== Block Spin =====
+function doBlockSpin()
+    if busy then return end
+    if remoteMissing then return end
+    
+    if not isGrounded() then return end
+    
+    local char = getMyChar()
+    local hrp = getMyHRP()
+    local hum = getMyHum()
+    if not char or not hrp or not hum then return end
+    
+    busy = true
+    
+    -- 1. Блок
+    safeFireServer(blockEvent, true)
+    
+    -- 2. Отключаем AutoRotate
+    local savedAutoRotate = hum.AutoRotate
+    hum.AutoRotate = false
+    
+    -- 3. Кручение
+    doSpin(hrp, function() end)
+    
+    -- 4. Прыжок через JUMP_DELAY
+    task.delay(JUMP_DELAY, function()
+        doBoostedJump()
+    end)
+    
+    -- 5. Снятие блока через BLOCK_TIME
+    task.delay(BLOCK_TIME, function()
+        safeFireServer(blockEvent, false)
+    end)
+    
+    -- 6. Возврат AutoRotate после кручения
+    task.delay(SPIN_TIME + 0.1, function()
+        hum.AutoRotate = savedAutoRotate
+        busy = false
+    end)
+end
+
+-- ===== Хоткей =====
+keep(UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.KeyCode == HOTKEY then
+        doBlockSpin()
+    end
+end))
+
+-- ===== Cleanup =====
+_G.__BlockSpinCleanup = function()
+    busy = false
+    for _, c in ipairs(globalConns) do pcall(function() c:Disconnect() end) end
+    globalConns = {}
+    if sg then sg:Destroy() end
+    _G.__BlockSpinCleanup = nil
+end
+
+print("[BlockSpin] v13 — мультитач перетаскивание")

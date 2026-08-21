@@ -1,0 +1,212 @@
+-- ==========================================
+-- ⚙️ НАСТРОЙКИ КОМБО (Можешь менять значения)
+-- ==========================================
+local SETTINGS = {
+    JumpPower = 77,
+    DelayBeforeAttack = 0.1,
+    RemoteArgs = { true, 1778020255.236586 },
+    DragThreshold = 20, -- сдвиг меньше этого (px) = клик, больше = перетаскивание
+}
+-- ==========================================
+
+local player = game.Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+-- ==========================================
+-- 📡 КЭШИРУЕМ REMOTE (ищем один раз, а не при каждом клике)
+-- ==========================================
+local mouse1Remote = nil
+task.spawn(function()
+    pcall(function()
+        mouse1Remote = ReplicatedStorage:WaitForChild("Remotes", 10)
+            :WaitForChild("game", 10)
+            :WaitForChild("action", 10)
+            :WaitForChild("mouse1", 10)
+    end)
+end)
+
+-- ==========================================
+-- 📡 СКАНЕР АНИМАЦИЙ (С ФИЛЬТРОМ СТЕН)
+-- ==========================================
+local foundAnim = nil
+
+local function scanForAnimations()
+    foundAnim = nil
+    local containers = {
+        ReplicatedStorage,
+        game:GetService("ReplicatedFirst"),
+        player.Character
+    }
+    for _, container in pairs(containers) do
+        pcall(function()
+            for _, obj in pairs(container:GetDescendants()) do
+                if obj:IsA("Animation") then
+                    local name = obj.Name:lower()
+                    if name:match("climb") or name:match("wall") or name:match("vault") then
+                        continue
+                    end
+                    if name:match("air") or name:match("double") or name:match("jump2") or name:match("flip") then
+                        foundAnim = obj
+                    elseif name:match("jump") and not foundAnim then
+                        foundAnim = obj
+                    end
+                end
+            end
+        end)
+    end
+end
+
+scanForAnimations()
+player.CharacterAdded:Connect(function()
+    task.wait(1)
+    scanForAnimations()
+end)
+
+local function playAnim()
+    if not foundAnim then return end
+    local char = player.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    local animator = hum:FindFirstChildOfClass("Animator")
+    if animator then
+        pcall(function()
+            local track = animator:LoadAnimation(foundAnim)
+            track:Play()
+        end)
+    end
+end
+-- ==========================================
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "ActionGui_JumpAttack"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = playerGui
+
+local Button = Instance.new("TextButton")
+Button.Size = UDim2.new(0, 200, 0, 50)
+Button.Position = UDim2.new(0.5, -100, 0.1, 0)
+Button.Text = "Сильный прыжок и удар"
+Button.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+Button.TextColor3 = Color3.fromRGB(255, 255, 255)
+Button.TextSize = 16
+Button.Active = true
+Button.Parent = ScreenGui
+
+local UICorner = Instance.new("UICorner")
+UICorner.CornerRadius = UDim.new(0, 8)
+UICorner.Parent = Button
+
+-- ==========================================
+-- 🎬 ДЕЙСТВИЕ ПРИ КЛИКЕ
+-- ==========================================
+local function doJumpAttack()
+    local character = player.Character
+    if not character then return end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local rootPart = character:FindFirstChild("HumanoidRootPart")
+    if not humanoid or not rootPart then return end
+
+    playAnim()
+
+    humanoid:SetStateEnabled(Enum.HumanoidStateType.Climbing, false)
+
+    humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+    rootPart.AssemblyLinearVelocity = Vector3.new(
+        rootPart.AssemblyLinearVelocity.X,
+        SETTINGS.JumpPower,
+        rootPart.AssemblyLinearVelocity.Z
+    )
+
+    task.wait(SETTINGS.DelayBeforeAttack)
+
+    if mouse1Remote then
+        mouse1Remote:FireServer(unpack(SETTINGS.RemoteArgs))
+    end
+
+    task.delay(1, function()
+        humanoid:SetStateEnabled(Enum.HumanoidStateType.Climbing, true)
+    end)
+end
+
+-- ==========================================
+-- ✅ ИСПРАВЛЕННОЕ НАЖАТИЕ И ПЕРЕТАСКИВАНИЕ
+-- Логика:
+--   1) Пока сдвиг < DragThreshold — кнопка НЕ двигается вообще.
+--   2) Отпустили, не превысив порог → КЛИК (запуск комбо).
+--   3) Превысили порог → перетаскивание, клика НЕ будет.
+-- ==========================================
+local activeInput = nil       -- зажатый на кнопке input
+local dragging = false        -- началось ли перетаскивание
+local pressPos = nil          -- где был палец/мышь в момент нажатия
+local dragStartInputPos = nil -- где палец, когда началось перетаскивание
+local dragStartBtnPos = nil   -- где была кнопка, когда началось перетаскивание
+
+local function isPress(input)
+    return input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch
+end
+
+Button.InputBegan:Connect(function(input)
+    if isPress(input) then
+        activeInput = input
+        dragging = false
+        pressPos = input.Position
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if not activeInput then return end
+
+    -- Тач двигается ТЕМ ЖЕ input-объектом, мышь — отдельным (MouseMovement)
+    local isTracked = (input == activeInput)
+        or (activeInput.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseMovement)
+    if not isTracked then return end
+
+    if not dragging then
+        -- МЁРТВАЯ ЗОНА: пока сдвиг меньше порога — кнопку не трогаем
+        if (input.Position - pressPos).Magnitude < SETTINGS.DragThreshold then
+            return
+        end
+        -- Порог превышен — начинаем перетаскивание с текущей точки
+        -- (пересчёт старта, чтобы кнопка не прыгнула сразу на 20px)
+        dragging = true
+        dragStartInputPos = input.Position
+        dragStartBtnPos = Button.Position
+    end
+
+    local delta = input.Position - dragStartInputPos
+    local newX = dragStartBtnPos.X.Offset + delta.X
+    local newY = dragStartBtnPos.Y.Offset + delta.Y
+
+    -- Не даём утащить кнопку за пределы экрана
+    local guiSize = ScreenGui.AbsoluteSize
+    local btnSize = Button.AbsoluteSize
+    local baseX = dragStartBtnPos.X.Scale * guiSize.X
+    local baseY = dragStartBtnPos.Y.Scale * guiSize.Y
+    newX = math.clamp(newX, -baseX, guiSize.X - btnSize.X - baseX)
+    newY = math.clamp(newY, -baseY, guiSize.Y - btnSize.Y - baseY)
+
+    Button.Position = UDim2.new(
+        dragStartBtnPos.X.Scale, newX,
+        dragStartBtnPos.Y.Scale, newY
+    )
+end)
+
+-- Клик ловим через InputEnded — надёжнее, чем Activated:
+-- срабатывает, даже если палец чуть съехал, но не дотянул до порога
+UserInputService.InputEnded:Connect(function(input)
+    if input ~= activeInput then return end
+    local wasDrag = dragging
+
+    activeInput = nil
+    dragging = false
+    pressPos = nil
+
+    if not wasDrag then
+        doJumpAttack()
+    end
+end)

@@ -1,0 +1,271 @@
+--!strict
+-- Ground Pound spammer: только GroundPound + кнопка включения/выключения.
+if _G.__GroundPoundSpamCleanup then pcall(_G.__GroundPoundSpamCleanup) end
+
+task.wait(1)
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+
+local SETTINGS = {
+    GroundPoundArg = 1786968963.8281,
+    DragThreshold = 50,
+    RemoteWaitTimeout = 10,
+    SpamInterval = 0.01,
+}
+
+local connections: { RBXScriptConnection } = {}
+local enabled = false
+local spamThread: thread? = nil
+local groundPoundEvent: RemoteEvent? = nil
+local gui: ScreenGui? = nil
+local btn: TextButton? = nil
+
+local function keep(conn: RBXScriptConnection): RBXScriptConnection
+    table.insert(connections, conn)
+    return conn
+end
+
+local function waitForChild(parent: Instance, childName: string, timeout: number): Instance?
+    local child = parent:FindFirstChild(childName)
+    if child then return child end
+
+    local ok, result = pcall(function()
+        return parent:WaitForChild(childName, timeout)
+    end)
+
+    if ok and result then return result end
+
+    warn(("Не удалось дождаться %s.%s"):format(parent:GetFullName(), childName))
+    return nil
+end
+
+local function findGroundPoundRemote(): RemoteEvent?
+    local remotes = waitForChild(ReplicatedStorage, "Remotes", SETTINGS.RemoteWaitTimeout)
+    if not remotes then return nil end
+
+    local gameFolder = waitForChild(remotes, "game", SETTINGS.RemoteWaitTimeout)
+    if not gameFolder then return nil end
+
+    local actionFolder = waitForChild(gameFolder, "action", SETTINGS.RemoteWaitTimeout)
+    if not actionFolder then return nil end
+
+    local event = waitForChild(actionFolder, "groundPound", SETTINGS.RemoteWaitTimeout)
+    if event and event:IsA("RemoteEvent") then
+        return event
+    end
+
+    warn("groundPound найден, но это не RemoteEvent")
+    return nil
+end
+
+local function getLiveHumanoid(): Humanoid?
+    local character = player.Character
+    if not character then return nil end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return nil end
+
+    return humanoid
+end
+
+local function fireGroundPound()
+    if not getLiveHumanoid() then return end
+
+    if not groundPoundEvent or not groundPoundEvent.Parent then
+        groundPoundEvent = findGroundPoundRemote()
+    end
+
+    if not groundPoundEvent then return end
+
+    local ok, err = pcall(function()
+        groundPoundEvent:FireServer(SETTINGS.GroundPoundArg)
+    end)
+
+    if not ok then
+        warn("Ошибка Ground Pound RemoteEvent:", err)
+    end
+end
+
+local function updateButton()
+    if not btn then return end
+
+    if enabled then
+        btn.Text = "GROUND POUND: ON"
+        btn.BackgroundColor3 = Color3.fromRGB(30, 150, 60)
+    else
+        btn.Text = "GROUND POUND: OFF"
+        btn.BackgroundColor3 = Color3.fromRGB(150, 40, 40)
+    end
+end
+
+local function stopSpam()
+    enabled = false
+    spamThread = nil
+    updateButton()
+end
+
+local function startSpam()
+    if enabled then return end
+
+    enabled = true
+    updateButton()
+
+    spamThread = task.spawn(function()
+        while enabled do
+            fireGroundPound()
+            task.wait(SETTINGS.SpamInterval)
+        end
+    end)
+end
+
+local function toggleSpam()
+    if enabled then
+        stopSpam()
+    else
+        startSpam()
+    end
+end
+
+local function getUiParent(): Instance
+    if typeof(gethui) == "function" then
+        local ok, result = pcall(function()
+            return gethui()
+        end)
+        if ok and typeof(result) == "Instance" then
+            return result
+        end
+    end
+
+    local playerGui = player:FindFirstChildOfClass("PlayerGui")
+    if playerGui then return playerGui end
+
+    local coreGui = game:GetService("CoreGui")
+    return coreGui
+end
+
+local uiParent = getUiParent()
+local oldGui = uiParent:FindFirstChild("GroundPoundSpamUI")
+if oldGui then oldGui:Destroy() end
+
+gui = Instance.new("ScreenGui")
+gui.Name = "GroundPoundSpamUI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = uiParent
+
+btn = Instance.new("TextButton")
+btn.Name = "GroundPoundButton"
+btn.Size = UDim2.new(0, 190, 0, 52)
+btn.Position = UDim2.new(0.5, -95, 0, 150)
+btn.BackgroundColor3 = Color3.fromRGB(150, 40, 40)
+btn.AutoButtonColor = true
+btn.Active = true
+btn.Selectable = true
+btn.Text = "GROUND POUND: OFF"
+btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 16
+btn.Parent = gui
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+local activeInput: InputObject? = nil
+local dragStart = Vector2.zero
+local startPos = btn.Position
+local movedDuringCurrentPress = false
+local handledCurrentPress = false
+
+local function isPressInput(input: InputObject): boolean
+    return input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function inputPosition2(input: InputObject): Vector2
+    return Vector2.new(input.Position.X, input.Position.Y)
+end
+
+keep(btn.InputBegan:Connect(function(input: InputObject)
+    if not isPressInput(input) then return end
+
+    -- Важно для мультитача: пока один палец уже управляет кнопкой,
+    -- остальные касания игнорируются и не могут перезаписать activeInput.
+    if activeInput then return end
+
+    activeInput = input
+    dragStart = inputPosition2(input)
+    startPos = btn.Position
+    movedDuringCurrentPress = false
+    handledCurrentPress = false
+end))
+
+keep(UserInputService.InputChanged:Connect(function(input: InputObject)
+    if input ~= activeInput then return end
+
+    local delta = inputPosition2(input) - dragStart
+    if delta.Magnitude >= SETTINGS.DragThreshold then
+        movedDuringCurrentPress = true
+    end
+
+    btn.Position = UDim2.new(
+        startPos.X.Scale,
+        startPos.X.Offset + delta.X,
+        startPos.Y.Scale,
+        startPos.Y.Offset + delta.Y
+    )
+end))
+
+local function finishPress(input: InputObject)
+    if input ~= activeInput then return end
+
+    activeInput = nil
+
+    if not movedDuringCurrentPress and not handledCurrentPress then
+        handledCurrentPress = true
+        toggleSpam()
+    end
+
+    task.delay(0.05, function()
+        if not activeInput then
+            movedDuringCurrentPress = false
+            handledCurrentPress = false
+        end
+    end)
+end
+
+keep(btn.InputEnded:Connect(finishPress))
+keep(UserInputService.InputEnded:Connect(finishPress))
+
+-- Не используем MouseButton1Click/TouchTap/Activated: при мультитаче Roblox
+-- иногда не отправляет эти события или отправляет несколько раз. Надёжнее
+-- переключать состояние вручную по завершению именно активного касания.
+
+keep(player.CharacterAdded:Connect(function()
+    groundPoundEvent = nil
+end))
+
+_G.__GroundPoundSpamCleanup = function()
+    enabled = false
+    spamThread = nil
+
+    for _, conn in ipairs(connections) do
+        pcall(function()
+            conn:Disconnect()
+        end)
+    end
+    table.clear(connections)
+
+    if gui then
+        gui:Destroy()
+        gui = nil
+    end
+
+    btn = nil
+    groundPoundEvent = nil
+    _G.__GroundPoundSpamCleanup = nil
+end
+
+print("✅ Ground Pound spammer загружен: нажми кнопку для ON/OFF")

@@ -1,0 +1,422 @@
+-- Slide + AutoBlock v33 – устранение микро-прыжка после слайда
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
+local lp = Players.LocalPlayer
+
+-- ===== Настройки =====
+local SLIDE_SPEED = 36
+local SLIDE_TILT = 5
+local SLIDE_BACK_ANGLE = 35
+local WALL_CHECK_DISTANCE = 3.5
+local GROUND_OFFSET = 0.4
+local COOLDOWN = 1
+local HRP_HEIGHT = 2.5
+local MAX_GROUND_CHECK = 25
+local MAX_SLOPE_DROP = 0.5
+local WINDUP = 0.15
+local EXIT_TIME = 0.12
+
+-- ===== Remote для блока =====
+local blockEvent = nil
+do
+    local ok, result = pcall(function()
+        return ReplicatedStorage:WaitForChild("Remotes", 15)
+            :WaitForChild("game", 15):WaitForChild("action", 15):WaitForChild("block", 15)
+    end)
+    if ok and result then blockEvent = result else warn("[SlideBlock] Remote 'block' не найден") end
+end
+local function fireBlock(on)
+    if blockEvent then pcall(function() blockEvent:FireServer(on) end) end
+end
+
+-- ===== Состояние =====
+local sliding, blockActive, cooldownUntil = false, false, 0
+local pendingStop, stopData = false, nil
+local slideConnection, animKillConnection = nil, nil
+local savedWalkSpeed, savedJumpPower, savedAutoRotate = 16, 50, true
+
+-- ===== GUI =====
+local pg = lp:FindFirstChild("PlayerGui")
+if not pg then repeat task.wait(0.25) until lp:FindFirstChild("PlayerGui") pg = lp.PlayerGui end
+local oldGui = pg:FindFirstChild("SlideGUI")
+if oldGui then oldGui:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "SlideGUI"
+sg.ResetOnSpawn = false
+sg.IgnoreGuiInset = true
+sg.Parent = pg
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 130, 0, 46)
+btn.Position = UDim2.new(0, 8, 0, 8)
+btn.BackgroundColor3 = Color3.fromRGB(40, 80, 160)
+btn.Text = "🛹 Slide"
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 16
+btn.BorderSizePixel = 0
+btn.Active = true
+btn.Draggable = false
+btn.Parent = sg
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+
+local function setBtnIdle()
+    if not sliding and os.clock() >= cooldownUntil then
+        btn.BackgroundColor3 = Color3.fromRGB(40, 80, 160)
+    end
+end
+
+-- ===== Перетаскивание =====
+local dragTouchId, dragOffset, dragMoved = nil, Vector2.new(0, 0), false
+local DRAG_THRESHOLD = 12
+local function isTouchOnBtn(pos)
+    local bp, bs = btn.AbsolutePosition, btn.AbsoluteSize
+    return pos.X >= bp.X and pos.X <= bp.X + bs.X and pos.Y >= bp.Y and pos.Y <= bp.Y + bs.Y
+end
+
+UserInputService.TouchStarted:Connect(function(input)
+    if dragTouchId ~= nil then return end
+    if not isTouchOnBtn(input.Position) then return end
+    dragTouchId = input
+    dragOffset = Vector2.new(btn.AbsolutePosition.X - input.Position.X, btn.AbsolutePosition.Y - input.Position.Y)
+    dragMoved = false
+end)
+
+UserInputService.TouchMoved:Connect(function(input)
+    if input ~= dragTouchId then return end
+    if math.abs(input.Delta.X) > DRAG_THRESHOLD * 0.3 or math.abs(input.Delta.Y) > DRAG_THRESHOLD * 0.3 then dragMoved = true end
+    local newX = input.Position.X + dragOffset.X
+    local newY = input.Position.Y + dragOffset.Y
+    local screenSize = sg.AbsoluteSize
+    newX = math.clamp(newX, 0, screenSize.X - btn.AbsoluteSize.X)
+    newY = math.clamp(newY, 0, screenSize.Y - btn.AbsoluteSize.Y)
+    btn.Position = UDim2.new(0, newX, 0, newY)
+end)
+
+UserInputService.TouchEnded:Connect(function(input)
+    if input ~= dragTouchId then return end
+    if not dragMoved then task.spawn(function() pcall(doSlide) end) end
+    dragTouchId = nil; dragMoved = false
+end)
+
+btn.MouseButton1Click:Connect(function()
+    task.spawn(function() pcall(doSlide) end)
+end)
+
+-- ===== Утилиты =====
+local function getChar() return lp.Character end
+local function getHum() local c = getChar(); return c and c:FindFirstChildOfClass("Humanoid") end
+local function getHRP() local c = getChar(); return c and c:FindFirstChild("HumanoidRootPart") end
+local function getAnimator() local h = getHum(); return h and h:FindFirstChildOfClass("Animator") end
+
+local function charRayParams()
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local char = getChar()
+    if char then params.FilterDescendantsInstances = {char} end
+    return params
+end
+
+local function getGroundY(hrp)
+    if not hrp then return nil end
+    local result = workspace:Raycast(hrp.Position, Vector3.new(0, -MAX_GROUND_CHECK, 0), charRayParams())
+    return result and (result.Position.Y + HRP_HEIGHT) or nil
+end
+
+local function isGrounded(hrp)
+    local groundY = getGroundY(hrp)
+    if not groundY then return false end
+    return math.abs(hrp.Position.Y - groundY) <= 0.5
+end
+
+local function isBlockedAhead(hrp, dir)
+    if not hrp then return false end
+    local result = workspace:Raycast(hrp.Position, dir * WALL_CHECK_DISTANCE, charRayParams())
+    if result and result.Instance then
+        local hitPart = result.Instance
+        local hitModel = hitPart:FindFirstAncestorOfClass("Model")
+        if hitModel and hitModel:FindFirstChildOfClass("Humanoid") then return true, "player" end
+        if hitPart.CanCollide then return true, "wall" end
+    end
+    return false
+end
+
+local function flatUnit(v, fallback)
+    local flat = Vector3.new(v.X, 0, v.Z)
+    return flat.Magnitude > 0.01 and flat.Unit or fallback
+end
+
+local function getSlideDirection(hum, hrp)
+    local md = hum.MoveDirection
+    if md.Magnitude > 0.05 then return flatUnit(md, nil) end
+    return flatUnit(hrp.CFrame.LookVector, Vector3.new(0, 0, -1))
+end
+
+-- ===== Заморозка только ног =====
+local function freezeLegsOnly()
+    local animator = getAnimator()
+    if not animator then return end
+    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+        if track.Priority == Enum.AnimationPriority.Movement then
+            pcall(function() track:Stop(0) end)
+        end
+    end
+    if animKillConnection then animKillConnection:Disconnect() end
+    animKillConnection = animator.AnimationPlayed:Connect(function(track)
+        if track.Priority == Enum.AnimationPriority.Movement then
+            pcall(function() track:Stop(0) end)
+        end
+    end)
+end
+
+local function unfreezeLegs()
+    if animKillConnection then animKillConnection:Disconnect(); animKillConnection = nil end
+end
+
+-- ===== Восстановление физики (v33: исправлен микро-прыжок) =====
+local function restorePhysics(data)
+    unfreezeLegs()
+    local hum, hrp = getHum(), getHRP()
+    if not hum or not hrp then
+        if blockActive then fireBlock(false); blockActive = false end
+        return
+    end
+
+    -- Сбрасываем скорости
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+
+    -- Восстанавливаем параметры до включения физики
+    hum.WalkSpeed = data.origWalkSpeed or 16
+    hum.JumpPower = data.origJumpPower or 50
+    hum.AutoRotate = false
+
+    -- Вычисляем целевую позицию строго на земле
+    local groundY = getGroundY(hrp)
+    local targetPos = hrp.Position
+    if groundY then
+        targetPos = Vector3.new(targetPos.X, groundY, targetPos.Z)
+    end
+
+    -- Направление лица по камере
+    local faceDir = Vector3.new(0, 0, -1)
+    local cam = workspace.CurrentCamera
+    if cam then
+        local flatLook = Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z)
+        if flatLook.Magnitude > 0.01 then
+            faceDir = flatLook.Unit
+        end
+    end
+
+    -- Временное отключение коллизий, чтобы избежать выталкивания
+    local char = getChar()
+    local partsToRestore = {}
+    if char then
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") and part.CanCollide then
+                table.insert(partsToRestore, part)
+                part.CanCollide = false
+            end
+        end
+    end
+
+    -- Устанавливаем позицию без риска пересечений
+    hrp.CFrame = CFrame.lookAt(targetPos, targetPos + faceDir)
+
+    -- Включаем коллизии обратно (персонаж уже на поверхности)
+    for _, part in ipairs(partsToRestore) do
+        part.CanCollide = true
+    end
+
+    -- Отключаем PlatformStand и даём физике стабилизироваться
+    hum.PlatformStand = false
+
+    -- Короткая пауза, чтобы Humanoid зафиксировался на месте
+    task.wait(0.03)
+
+    -- Включаем AutoRotate и принудительно переводим в состояние бега
+    hum.AutoRotate = true
+    pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+
+    -- Завершаем блок, если был активен
+    if blockActive then fireBlock(false); blockActive = false end
+
+    -- Кулдаун
+    cooldownUntil = os.clock() + COOLDOWN
+    btn.BackgroundColor3 = Color3.fromRGB(100, 100, 100)
+    task.delay(COOLDOWN, setBtnIdle)
+end
+
+-- ===== ESC =====
+GuiService.MenuOpened:Connect(function()
+    if sliding and not pendingStop then
+        pendingStop = true
+        stopData = {
+            origWalkSpeed = savedWalkSpeed,
+            origJumpPower = savedJumpPower,
+            origAutoRotate = savedAutoRotate,
+        }
+        if slideConnection then slideConnection:Disconnect(); slideConnection = nil end
+        sliding = false
+    end
+end)
+
+GuiService.MenuClosed:Connect(function()
+    if pendingStop then
+        pendingStop = false
+        restorePhysics(stopData)
+        stopData = nil
+    end
+end)
+
+-- ===== Главная функция слайда =====
+function doSlide()
+    local now = os.clock()
+    if sliding or now < cooldownUntil or pendingStop then return end
+
+    local hum, hrp = getHum(), getHRP()
+    if not hum or not hrp then return end
+    if not isGrounded(hrp) then return end
+
+    local slideDir = getSlideDirection(hum, hrp)
+
+    if not blockActive then fireBlock(true); blockActive = true end
+
+    task.wait(WINDUP)
+
+    hum, hrp = getHum(), getHRP()
+    if not hum or not hrp then
+        if blockActive then fireBlock(false); blockActive = false end
+        return
+    end
+
+    slideDir = getSlideDirection(hum, hrp)
+
+    sliding = true
+    btn.BackgroundColor3 = Color3.fromRGB(30, 110, 30)
+
+    savedWalkSpeed = hum.WalkSpeed
+    savedJumpPower = hum.JumpPower
+    savedAutoRotate = hum.AutoRotate
+
+    hum.PlatformStand = true
+    hum.WalkSpeed = 0
+    hum.JumpPower = 0
+    hum.AutoRotate = false
+    freezeLegsOnly()
+
+    local tiltDir = math.random(0, 1) == 0 and 1 or -1
+    local tiltAngle = math.rad(SLIDE_TILT * tiltDir)
+
+    local currentRot = hrp.CFrame - hrp.Position
+
+    local elapsed = 0
+    local slideDuration = 0.4 + math.random() * 0.1
+    local ended = false
+    local conn
+
+    local lastGroundY = getGroundY(hrp)
+    if not lastGroundY then
+        if blockActive then fireBlock(false); blockActive = false end
+        return
+    end
+
+    local function endSlide(reason)
+        if ended then return end
+        ended = true
+        if conn then conn:Disconnect() end
+        if slideConnection == conn then slideConnection = nil end
+        sliding = false
+
+        if pendingStop then
+            if stopData then stopData.slideDir = slideDir end
+            return
+        end
+
+        restorePhysics({
+            origWalkSpeed = savedWalkSpeed,
+            origJumpPower = savedJumpPower,
+            origAutoRotate = savedAutoRotate,
+        })
+
+        if reason then print("[SlideBlock] Остановлен:", reason) end
+    end
+
+    conn = RunService.Heartbeat:Connect(function(dt)
+        if pendingStop then return end
+
+        local hrpCur, humCur = getHRP(), getHum()
+        if not hrpCur or not humCur then endSlide("персонаж пропал"); return end
+
+        local groundY = getGroundY(hrpCur)
+        if not groundY then
+            endSlide("в воздухе")
+            return
+        end
+
+        if groundY < lastGroundY - MAX_SLOPE_DROP then
+            endSlide("слишком крутой спуск")
+            return
+        end
+
+        lastGroundY = groundY
+
+        local blocked, blockType = isBlockedAhead(hrpCur, slideDir)
+        if blocked then endSlide(blockType == "player" and "врезался в игрока" or "врезался в стену"); return end
+
+        elapsed += dt
+
+        -- Плавный выход
+        if elapsed >= slideDuration then
+            local exitProgress = (elapsed - slideDuration) / EXIT_TIME
+            if exitProgress >= 1 then
+                endSlide()
+                return
+            end
+            local k = 1 - exitProgress
+            local backAngle = math.rad(SLIDE_BACK_ANGLE) * k
+            local speed = SLIDE_SPEED * k
+            local moveStep = slideDir * speed * dt
+            local curPos = hrpCur.Position
+            local newPos = Vector3.new(curPos.X + moveStep.X, groundY + GROUND_OFFSET, curPos.Z + moveStep.Z)
+
+            hrpCur.CFrame = CFrame.new(newPos) * currentRot * CFrame.Angles(backAngle, 0, tiltAngle * k)
+            hrpCur.AssemblyLinearVelocity = Vector3.new(slideDir.X * speed, 0, slideDir.Z * speed)
+            hrpCur.AssemblyAngularVelocity = Vector3.zero
+            return
+        end
+
+        -- Основная фаза
+        local progress = math.min(elapsed / slideDuration, 1)
+        local backAngle = math.rad(SLIDE_BACK_ANGLE * progress)
+        local speed = SLIDE_SPEED
+        local moveStep = slideDir * speed * dt
+        local curPos = hrpCur.Position
+        local newPos = Vector3.new(curPos.X + moveStep.X, groundY + GROUND_OFFSET, curPos.Z + moveStep.Z)
+
+        hrpCur.CFrame = CFrame.new(newPos) * currentRot * CFrame.Angles(backAngle, 0, tiltAngle)
+
+        hrpCur.AssemblyLinearVelocity = Vector3.new(slideDir.X * speed, 0, slideDir.Z * speed)
+        hrpCur.AssemblyAngularVelocity = Vector3.zero
+    end)
+
+    slideConnection = conn
+end
+
+-- ===== Респавн =====
+lp.CharacterAdded:Connect(function(char)
+    if slideConnection then slideConnection:Disconnect(); slideConnection = nil end
+    if animKillConnection then animKillConnection:Disconnect(); animKillConnection = nil end
+    sliding = false
+    pendingStop = false
+    stopData = nil
+    if blockActive then fireBlock(false); blockActive = false end
+    cooldownUntil = 0
+    setBtnIdle()
+end)
+
+print("[SlideBlock] v33 – микро-прыжок после слайда полностью исправлен")

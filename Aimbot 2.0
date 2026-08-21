@@ -1,0 +1,963 @@
+-- Aimbot (v9 Max Stable - Optimized Edition)
+-- Глубокая оптимизация: исправлены утечки памяти, дрожание камеры, обновлены потоки и пинг.
+
+if _G.__AimbotCleanup then
+    pcall(_G.__AimbotCleanup)
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+
+if _G.__AimbotStepName then
+    pcall(function()
+        RunService:UnbindFromRenderStep(_G.__AimbotStepName)
+    end)
+end
+
+local player = Players.LocalPlayer
+local camera = Workspace.CurrentCamera
+
+-- ========== НАСТРОЙКИ ==========
+local FOV            = 70
+local MAX_DISTANCE   = 1000
+local ONSCREEN_ONLY  = false
+local PRIORITY       = "crosshair" -- crosshair | distance | health
+local AIM_PART       = "Torso"     -- Torso | Head
+
+local INCLUDE_NPCS     = true
+local IGNORE_TEAMMATES = true
+local NPC_REFRESH      = 2
+local NPC_MAX          = 120
+local NPC_SCAN_LIMIT   = 12000
+
+local HOLD_MODE   = false
+local TOGGLE_KEY  = Enum.KeyCode.V
+local SWITCH_KEY  = Enum.KeyCode.T
+local RELOCK_TIME = 5
+
+local SHOW_HIGHLIGHT   = true
+local SHOW_TARGET_NAME = true
+
+-- УВЕЛИЧЕН ПРИОРИТЕТ РЕНДЕРА ДЛЯ ПЕРЕБИВАНИЯ КАСТОМНЫХ КАМЕР
+local RENDER_PRIORITY_OFFSET = 1500 
+local MAX_PROFILES   = 450
+local MAX_PREDICTIONS = 50
+
+-- Aim feel
+local AIM_SMOOTHING  = 0      -- 0 = резко; >0 = плавнее
+local MAX_TURN_SPEED = 0      -- град/сек; 0 = без лимита
+local AIM_DEADZONE   = 0.00025 -- микро-мертвая зона против дрожи
+
+-- Prediction
+local ACCEL_COMP       = 0.18
+local MAX_ACCEL        = 250
+local TELEPORT_DISTANCE = 80
+
+-- Optional
+local VISIBILITY_CHECK = false
+local HOTKEYS_ENABLED  = true
+
+local RESET_PROFILES_KEY   = Enum.KeyCode.R
+local SWITCH_AIM_PART_KEY  = Enum.KeyCode.H
+local SWITCH_PRIORITY_KEY  = Enum.KeyCode.P
+local TOGGLE_HIGHLIGHT_KEY = Enum.KeyCode.K
+
+-- ========== КАЛИБРОВКА ==========
+local MAX_LEAD      = 0.22
+local START_FACTOR  = 0.85
+local FACTOR_MIN    = 0.50
+local FACTOR_MAX    = 1.60
+local TUNE_GAIN     = 0.22
+local TUNE_DEADZONE = 0.05
+local CONF_FULL     = 10
+local VEL_FILTER    = 0.05
+local TURN_REJECT   = 0.35
+local DATA_RATE     = 1 / 30
+
+-- ========== УТИЛИТЫ ==========
+local function clearTable(t)
+    if typeof(t) ~= "table" then return end
+    table.clear(t) -- Оптимизация Luau (вместо ручного цикла)
+end
+
+local function isFinite(n)
+    return typeof(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function isValidVector3(v)
+    if typeof(v) ~= "Vector3" then return false end
+    if not (isFinite(v.X) and isFinite(v.Y) and isFinite(v.Z)) then return false end
+    if math.abs(v.X) > 1e6 or math.abs(v.Y) > 1e6 or math.abs(v.Z) > 1e6 then return false end
+    return true
+end
+
+local function getSafePosition(part)
+    local ok, pos = pcall(function() return part.Position end)
+    if ok and isValidVector3(pos) then return pos end
+    return nil
+end
+
+local MAX_VELOCITY = 500
+
+local function sanitizeVelocity(v)
+    if typeof(v) ~= "Vector3" or not isValidVector3(v) then return Vector3.zero end
+    local mag = v.Magnitude
+    if not isFinite(mag) then return Vector3.zero end
+    if mag > MAX_VELOCITY then
+        return mag > 0 and v.Unit * MAX_VELOCITY or Vector3.zero
+    end
+    return v
+end
+
+local function sanitizeFactor(f)
+    if not isFinite(f) then return START_FACTOR end
+    return math.clamp(f, FACTOR_MIN, FACTOR_MAX)
+end
+
+local function getPlayerFromCharacter(model)
+    local ok, plr = pcall(function() return Players:GetPlayerFromCharacter(model) end)
+    return ok and plr or nil
+end
+
+local function safeSpawn(fn)
+    -- Убран фолбэк на устаревший spawn()
+    pcall(function() task.spawn(fn) end)
+end
+
+-- ========== ПРОФИЛИ ==========
+local PROFILES = _G.__AimbotProfiles or {}
+_G.__AimbotProfiles = PROFILES
+
+local SELF = _G.__AimbotSelf or { ping = 0.05, frame = 1 / 60 }
+_G.__AimbotSelf = SELF
+
+local SERVER = _G.__AimbotServer or { step = 1 / 60 }
+_G.__AimbotServer = SERVER
+
+local cachedPriorFactor = START_FACTOR
+local priorCacheTime = 0
+
+local function updatePriorFactor(now)
+    local sum, weight = 0, 0
+    for _, prof in pairs(PROFILES) do
+        prof.factor = sanitizeFactor(prof.factor)
+        local cw = math.min(prof.conf or 0, CONF_FULL)
+        if cw > 0 and isFinite(prof.factor) then
+            sum = sum + prof.factor * cw
+            weight = weight + cw
+        end
+    end
+    cachedPriorFactor = weight > 0 and sanitizeFactor(sum / weight) or START_FACTOR
+    priorCacheTime = now
+end
+
+local function priorFactor(now)
+    now = now or os.clock()
+    if now - priorCacheTime >= 1 then updatePriorFactor(now) end
+    return cachedPriorFactor
+end
+
+-- ========== GUI ==========
+local function getGuiParent()
+    local ok, hui = pcall(function() return gethui and gethui() end)
+    if ok and hui then return hui end
+    if pcall(function() return CoreGui.Name end) then return CoreGui end
+    return player:WaitForChild("PlayerGui")
+end
+
+local guiParent = getGuiParent()
+local old = guiParent:FindFirstChild("AimbotGui")
+if old then pcall(function() old:Destroy() end) end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AimbotGui"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+gui.DisplayOrder = 999
+gui.Parent = guiParent
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 260, 0, 55)
+btn.Position = UDim2.new(0.5, -130, 0, 20)
+btn.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+btn.TextColor3 = Color3.fromRGB(255, 60, 60)
+btn.TextSize = 17
+btn.Font = Enum.Font.GothamBold
+btn.Text = "Аимбот: ВЫКЛ"
+btn.BorderSizePixel = 0
+btn.Active = true
+btn.Selectable = true
+btn.AutoButtonColor = false
+btn.ZIndex = 999
+btn.Parent = gui
+
+local savedBtnPos = _G.__AimbotBtnPos
+if typeof(savedBtnPos) == "UDim2" then btn.Position = savedBtnPos end
+
+pcall(function() Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8) end)
+pcall(function()
+    local stroke = Instance.new("UIStroke", btn)
+    stroke.Color = Color3.fromRGB(255, 255, 255)
+    stroke.Thickness = 1.5
+    stroke.Transparency = 0.5
+end)
+
+local hl = Instance.new("Highlight")
+hl.FillTransparency = 0.7
+hl.OutlineColor = Color3.fromRGB(255, 80, 80)
+hl.FillColor = Color3.fromRGB(255, 80, 80)
+hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+hl.Enabled = false
+hl.Parent = gui
+
+-- ========== СОЕДИНЕНИЯ ==========
+local conns = {}
+local function keep(c) table.insert(conns, c); return c end
+
+-- ========== DRAG ==========
+local DRAG_THRESHOLD = 8
+
+do
+    local pressInput, dragStart, startPos
+    local moved = false
+
+    keep(btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            if pressInput then return end
+            pressInput = input
+            moved = false
+            dragStart = input.Position
+            startPos = btn.Position
+        end
+    end))
+
+    keep(UserInputService.InputChanged:Connect(function(input)
+        if not pressInput or not dragStart then return end
+        if pressInput.UserInputType == Enum.UserInputType.Touch then
+            if input ~= pressInput then return end
+        elseif input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+
+        local delta = input.Position - dragStart
+        if not moved and delta.Magnitude < DRAG_THRESHOLD then return end
+        moved = true
+        btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end))
+
+    keep(UserInputService.InputEnded:Connect(function(input)
+        if pressInput and (input == pressInput or input.UserInputType == Enum.UserInputType.MouseButton1) then
+            pressInput = nil
+            dragStart = nil
+            _G.__AimbotBtnPos = btn.Position
+        end
+    end))
+
+    keep(btn.Activated:Connect(function()
+        if moved then moved = false return end
+        if _G.__AimbotToggle then _G.__AimbotToggle() end
+    end))
+end
+
+-- ========== СОСТОЯНИЕ ==========
+local scriptActive = true
+local enabled = false
+local currentTarget = nil
+local lockedPlayer = nil
+local relockUntil = 0
+
+local predictions = {}
+local npcCache = {}
+local blacklist = {}
+
+local dataTimer = 0
+local uiTimer = 0
+local npcScanBusy = false
+
+local filtPart = nil
+local filtVel = Vector3.zero
+local filtAccel = Vector3.zero
+local lastFiltVel = Vector3.zero
+local lastFiltVelTime = 0
+
+-- ========== BLACKLIST ==========
+local function blacklistTarget(char)
+    blacklist[char] = os.clock() + 3
+end
+
+local function isBlacklisted(char)
+    local expire = blacklist[char]
+    if expire == nil then return false end
+    local now = os.clock()
+    if now >= expire then
+        blacklist[char] = nil
+        return false
+    end
+    return true
+end
+
+local function cleanBlacklist(now)
+    for char, expire in pairs(blacklist) do
+        if now >= expire then blacklist[char] = nil end
+    end
+end
+
+-- ========== БАЗА ==========
+local function getAimPart(char)
+    if AIM_PART == "Head" then
+        return char:FindFirstChild("Head") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("HumanoidRootPart")
+    end
+    return char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head")
+end
+
+local function isAlive(char)
+    if not char or not char.Parent then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    return getAimPart(char) ~= nil
+end
+
+local function isTeammate(plr)
+    if not IGNORE_TEAMMATES then return false end
+    if not plr.Team or not player.Team then return false end
+    return plr.Team == player.Team
+end
+
+local function profileKey(char)
+    local plr = getPlayerFromCharacter(char)
+    if plr then return "p:" .. plr.UserId end
+    local ok, fullName = pcall(function() return char:GetFullName() end)
+    return ok and fullName and ("n:" .. fullName) or ("n:" .. tostring(char))
+end
+
+local function getProfile(char)
+    local key = profileKey(char)
+    local prof = PROFILES[key]
+    if not prof then
+        prof = {
+            factor = sanitizeFactor(priorFactor(os.clock())),
+            conf = 0, lag = 0, interval = nil, speed = 0,
+            lastPos = nil, lastChange = nil, lastSeen = 0,
+        }
+        PROFILES[key] = prof
+    end
+    prof.factor = sanitizeFactor(prof.factor)
+    if not isFinite(prof.speed) then prof.speed = 0 end
+    if not isFinite(prof.lag) then prof.lag = 0 end
+    return prof
+end
+
+-- ========== NPC SCAN (ОПТИМИЗИРОВАН) ==========
+local function refreshNPCs()
+    local newCache = {}
+    if not INCLUDE_NPCS or not scriptActive then
+        if scriptActive then npcCache = newCache end
+        return
+    end
+
+    local seen = {}
+    local stack = {Workspace}
+    local count = 0
+    local scanned = 0
+
+    while #stack > 0 and count < NPC_MAX and scanned < NPC_SCAN_LIMIT do
+        if not scriptActive then return end
+        local container = stack[#stack]
+        stack[#stack] = nil -- Быстрое удаление с конца (O(1))
+        scanned = scanned + 1
+
+        if scanned % 250 == 0 then task.wait() end
+
+        local ok, children = pcall(function() return container:GetChildren() end)
+        if ok and children then
+            for _, obj in ipairs(children) do
+                if count >= NPC_MAX or scanned >= NPC_SCAN_LIMIT then break end
+                if obj:IsA("Humanoid") then
+                    local model = obj.Parent
+                    if model and model ~= player.Character and not seen[model] and not getPlayerFromCharacter(model) then
+                        seen[model] = true
+                        table.insert(newCache, model)
+                        count = count + 1
+                    end
+                elseif obj:IsA("Model") or obj:IsA("Folder") then
+                    table.insert(stack, obj)
+                end
+            end
+        end
+    end
+    if scriptActive then npcCache = newCache end
+end
+
+local function requestNPCRefresh()
+    if not scriptActive or not INCLUDE_NPCS or npcScanBusy then return end
+    npcScanBusy = true
+    safeSpawn(function()
+        pcall(refreshNPCs)
+        if scriptActive then npcScanBusy = false end
+    end)
+end
+
+safeSpawn(function()
+    while scriptActive do
+        if enabled and INCLUDE_NPCS then requestNPCRefresh() end
+        task.wait(math.clamp(NPC_REFRESH, 0.75, 10))
+    end
+end)
+
+local function forEachTarget(fn)
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= player and plr.Character and not isTeammate(plr) then
+            fn(plr.Character)
+        end
+    end
+    local cache = npcCache
+    for i = #cache, 1, -1 do
+        local model = cache[i]
+        if not model or not model.Parent then
+            table.remove(cache, i)
+        else
+            fn(model)
+        end
+    end
+end
+
+-- ========== ТЕЛЕМЕТРИЯ (ИСПРАВЛЕН ПИНГ) ==========
+local function measureSelf(dt)
+    local ping = 0.05
+    
+    -- СОВРЕМЕННЫЙ МЕТОД ПИНГА (GetNetworkPing)
+    local ok1, pingVal = pcall(function() return player:GetNetworkPing() end)
+    if ok1 and typeof(pingVal) == "number" and pingVal > 0 then
+        ping = pingVal
+    else
+        -- Фолбэк: Старый метод через Stats
+        local ok2, statsPing = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+        if ok2 and isFinite(statsPing) and statsPing > 0 then
+            ping = statsPing / 1000 -- Переводим в секунды
+        end
+    end
+
+    if isFinite(ping) and ping > 0 then
+        if ping < 2 then
+            SELF.ping = SELF.ping + (ping - SELF.ping) * 0.06
+        end
+    end
+
+    SELF.frame = SELF.frame + (dt - SELF.frame) * 0.1
+    if not isFinite(SELF.ping) then SELF.ping = 0.05 end
+    if not isFinite(SELF.frame) then SELF.frame = 1 / 60 end
+end
+
+keep(RunService.Heartbeat:Connect(function(step)
+    if isFinite(step) then
+        SERVER.step = SERVER.step + (step - SERVER.step) * 0.05
+        if not isFinite(SERVER.step) then SERVER.step = 1 / 60 end
+    end
+end))
+
+local function collectTelemetry(now)
+    forEachTarget(function(char)
+        if not isAlive(char) then return end
+        local part = getAimPart(char)
+        if not part then return end
+        local pos = getSafePosition(part)
+        if not pos then return end
+
+        local prof = getProfile(char)
+        prof.lastSeen = now
+
+        local vel = sanitizeVelocity(part.AssemblyLinearVelocity)
+        local velMag = vel.Magnitude
+        if isFinite(velMag) then
+            prof.speed = prof.speed + (velMag - prof.speed) * 0.2
+        end
+        if not isFinite(prof.speed) then prof.speed = 0 end
+
+        if prof.lastPos then
+            local deltaVec = pos - prof.lastPos
+            local delta = deltaVec.Magnitude
+            if isFinite(delta) then
+                if delta > TELEPORT_DISTANCE then
+                    prof.lastPos = pos
+                    prof.lastChange = now
+                    prof.speed = 0
+                    prof.interval = nil
+                    prof.lag = 0
+                    return
+                end
+                if delta > 0.02 then
+                    if prof.lastChange then
+                        local gap = now - prof.lastChange
+                        if isFinite(gap) and gap > 0.001 and gap < 0.5 then
+                            prof.interval = prof.interval and (prof.interval + (gap - prof.interval) * 0.12) or gap
+                        end
+                    end
+                    prof.lastChange = now
+                end
+            end
+        end
+        prof.lastPos = pos
+
+        if prof.interval and not isFinite(prof.interval) then prof.interval = nil end
+        local base = math.min(prof.interval or SERVER.step, 0.15)
+        prof.lag = prof.lag + (base * 0.5 - prof.lag) * 0.2
+        if not isFinite(prof.lag) then prof.lag = 0 end
+    end)
+
+    for key, prof in pairs(PROFILES) do
+        if prof.lastSeen and now - prof.lastSeen > 300 then PROFILES[key] = nil end
+    end
+
+    local count = 0
+    for _ in pairs(PROFILES) do count = count + 1 end
+    if count > MAX_PROFILES + 50 then
+        local list = {}
+        for key, prof in pairs(PROFILES) do
+            table.insert(list, {key = key, seen = prof.lastSeen or 0})
+        end
+        table.sort(list, function(a, b) return a.seen < b.seen end)
+        for i = 1, count - MAX_PROFILES do
+            if list[i] then PROFILES[list[i].key] = nil end
+        end
+    end
+end
+
+-- ========== ВИДИМОСТЬ (ОПТИМИЗИРОВАНА - БЕЗ УТЕЧЕК ПАМЯТИ) ==========
+local raycastParams = RaycastParams.new()
+raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+local visibilityFilter = {} -- Создается ОДИН раз!
+
+local function isVisible(char, part)
+    if not VISIBILITY_CHECK then return true end
+    if not camera or not camera.Parent then return true end
+    local pos = getSafePosition(part)
+    if not pos then return false end
+
+    -- Очищаем старый массив без создания нового (Защита от GC лагов)
+    table.clear(visibilityFilter)
+    if player.Character then
+        table.insert(visibilityFilter, player.Character)
+    end
+    raycastParams.FilterDescendantsInstances = visibilityFilter
+
+    local origin = camera.CFrame.Position
+    local direction = pos - origin
+    if direction.Magnitude < 0.1 then return true end
+
+    local result = Workspace:Raycast(origin, direction, raycastParams)
+    if not result then return true end
+    return result.Instance:IsDescendantOf(char)
+end
+
+-- ========== ЗАХВАТ ==========
+local function screenDist(part)
+    if not camera or not camera.Parent then return nil end
+    local pos = getSafePosition(part)
+    if not pos then return nil end
+
+    local camCF = camera.CFrame
+    local delta = pos - camCF.Position
+    if delta.Magnitude > MAX_DISTANCE then return nil end
+
+    local sp, onScreen = camera:WorldToViewportPoint(pos)
+    if onScreen then
+        local c = camera.ViewportSize * 0.5
+        return (Vector2.new(sp.X, sp.Y) - Vector2.new(c.X, c.Y)).Magnitude
+    end
+    if ONSCREEN_ONLY then return nil end
+    if delta.Magnitude < 0.01 then return 0 end
+
+    local cos = math.clamp(camCF.LookVector:Dot(delta.Unit), -1, 1)
+    local fovRad = math.rad(camera.FieldOfView)
+    if not isFinite(fovRad) or fovRad <= 0 then return nil end
+    local pxPerRad = camera.ViewportSize.Y / fovRad
+    return math.acos(cos) * pxPerRad
+end
+
+local function selectTarget()
+    local best, bestScore = nil, math.huge
+    local camPos = camera and camera.CFrame.Position or Vector3.zero
+
+    forEachTarget(function(char)
+        if isBlacklisted(char) or not isAlive(char) then return end
+        local part = getAimPart(char)
+        if not part then return end
+        local pos = getSafePosition(part)
+        if not pos then return end
+        if VISIBILITY_CHECK and not isVisible(char, part) then return end
+
+        local d = screenDist(part)
+        if not d or d > FOV then return end
+
+        local score
+        if PRIORITY == "distance" then
+            score = (pos - camPos).Magnitude
+        elseif PRIORITY == "health" then
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            score = hum and hum.Health or math.huge
+        else
+            score = d
+        end
+
+        if isFinite(score) and score < bestScore then
+            bestScore = score
+            best = char
+        end
+    end)
+    return best
+end
+
+-- ========== УПРЕЖДЕНИЕ ==========
+local function leadTimeFor(prof, now)
+    local w = math.min((prof.conf or 0) / CONF_FULL, 1)
+    local factor = sanitizeFactor(priorFactor(now) * (1 - w) + prof.factor * w)
+    local raw = SELF.ping * 0.5 + prof.lag
+    if not isFinite(raw) then return 0 end
+    return math.clamp(raw * factor, 0, MAX_LEAD)
+end
+
+local function autoTune(char, part, now)
+    local prof = getProfile(char)
+    local posNow = getSafePosition(part)
+    if not posNow then return end
+
+    for i = #predictions, 1, -1 do
+        local rec = predictions[i]
+        if rec.part ~= part or not rec.part.Parent or not isValidVector3(rec.pos) then
+            table.remove(predictions, i)
+        elseif now >= rec.t then
+            local vel = sanitizeVelocity(part.AssemblyLinearVelocity)
+            local speed = vel.Magnitude
+            if isFinite(speed) and speed > 6 and rec.dir then
+                local dirNow = vel.Unit
+                if dirNow:Dot(rec.dir) > 1 - TURN_REJECT then
+                    local along = (posNow - rec.pos):Dot(rec.dir)
+                    local travel = math.max(rec.speed * rec.lead, 0.5)
+                    if isFinite(along) and isFinite(travel) and travel > 0 then
+                        local err = math.clamp(along / travel, -1, 1)
+                        if math.abs(err) > TUNE_DEADZONE then
+                            local gain = TUNE_GAIN / (1 + (prof.conf or 0) * 0.4)
+                            prof.factor = sanitizeFactor(prof.factor + err * gain)
+                        end
+                        prof.conf = math.min((prof.conf or 0) + 1, CONF_FULL * 4)
+                    end
+                end
+            end
+            table.remove(predictions, i)
+        end
+    end
+end
+
+local function getPredictedPosition(char, part, now, dt)
+    local basePos = getSafePosition(part)
+    if not basePos then return nil end
+    local vel = sanitizeVelocity(part.AssemblyLinearVelocity)
+
+    if filtPart ~= part then
+        filtPart = part; filtVel = vel; filtAccel = Vector3.zero
+        lastFiltVel = vel; lastFiltVelTime = now
+    else
+        local a = math.clamp(1 - math.exp(-dt / VEL_FILTER), 0, 1)
+        local newVel = sanitizeVelocity(filtVel:Lerp(vel, a))
+        local ddt = now - lastFiltVelTime
+        if ddt > 0.001 and isFinite(ddt) then
+            local rawAccel = (newVel - lastFiltVel) / ddt
+            if isValidVector3(rawAccel) then
+                local mag = rawAccel.Magnitude
+                if isFinite(mag) and mag > MAX_ACCEL then rawAccel = rawAccel.Unit * MAX_ACCEL end
+                local accA = math.clamp(1 - math.exp(-dt / (VEL_FILTER * 2)), 0, 1)
+                filtAccel = filtAccel:Lerp(rawAccel, accA)
+                if not isValidVector3(filtAccel) then filtAccel = Vector3.zero end
+            end
+        end
+        filtVel = newVel; lastFiltVel = newVel; lastFiltVelTime = now
+    end
+
+    local prof = getProfile(char)
+    local lead = leadTimeFor(prof, now)
+    local predicted = basePos + filtVel * lead + filtAccel * (0.5 * ACCEL_COMP * lead * lead)
+
+    if not isValidVector3(predicted) then predicted = basePos end
+    local speed = filtVel.Magnitude
+    if isFinite(speed) and lead > 0 then
+        local maxDev = speed * lead * 1.75 + 5
+        local offset = predicted - basePos
+        local offMag = offset.Magnitude
+        if isFinite(offMag) and offMag > maxDev then
+            predicted = basePos + offset.Unit * maxDev
+        end
+    end
+
+    table.insert(predictions, {
+        t = now + lead, pos = predicted, lead = lead, part = part,
+        speed = isFinite(speed) and speed or 0,
+        dir = (isFinite(speed) and speed > 0.1) and filtVel.Unit or nil,
+    })
+    if #predictions > MAX_PREDICTIONS then table.remove(predictions, 1) end
+    return predicted
+end
+
+-- ========== STATE / UI ==========
+local function resetAim(keepRelock)
+    if not keepRelock then lockedPlayer = nil; relockUntil = 0 end
+    currentTarget = nil
+    clearTable(predictions)
+    filtPart = nil; filtVel = Vector3.zero; filtAccel = Vector3.zero
+    lastFiltVel = Vector3.zero; lastFiltVelTime = 0
+    pcall(function() hl.Enabled = false; hl.Adornee = nil end)
+end
+
+local function aimAllowed()
+    if not HOLD_MODE then return true end
+    return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+end
+
+local function updateButtonText()
+    if not enabled then
+        btn.Text = "Аимбот: ВЫКЛ"
+        btn.TextColor3 = Color3.fromRGB(255, 60, 60)
+        return
+    end
+    if not SHOW_TARGET_NAME then
+        btn.Text = "Аимбот: ВКЛ"
+        btn.TextColor3 = Color3.fromRGB(60, 255, 120)
+        return
+    end
+    local name = "нет цели"
+    if currentTarget and currentTarget.Parent then
+        local plr = getPlayerFromCharacter(currentTarget)
+        if plr then
+            local ok, displayName = pcall(function() return plr.DisplayName end)
+            name = (ok and displayName and displayName ~= "") and displayName or plr.Name
+        else
+            name = currentTarget.Name
+        end
+    end
+    name = tostring(name)
+    if #name > 18 then name = name:sub(1, 18) .. "…" end
+    btn.Text = "Аимбот: ВКЛ | " .. name
+    btn.TextColor3 = Color3.fromRGB(60, 255, 120)
+end
+
+-- ========== CAMERA APPLY ==========
+local function applyCamera(aimPos, dt)
+    if not camera or not camera.Parent then return end
+    local camPos = camera.CFrame.Position
+    if not isValidVector3(camPos) or not isValidVector3(aimPos) then return end
+
+    local offset = aimPos - camPos
+    if offset.Magnitude < 0.05 then return end
+
+    local desiredCF = CFrame.lookAt(camPos, aimPos)
+    local currentLook = camera.CFrame.LookVector
+    local desiredLook = desiredCF.LookVector
+
+    if isValidVector3(currentLook) and isValidVector3(desiredLook) then
+        local dot = math.clamp(currentLook:Dot(desiredLook), -1, 1)
+        local angle = math.acos(dot)
+        if isFinite(angle) then
+            if AIM_DEADZONE > 0 and angle < AIM_DEADZONE then return end
+            if MAX_TURN_SPEED > 0 and angle > 0 then
+                local maxRad = math.rad(MAX_TURN_SPEED) * dt
+                if isFinite(maxRad) and angle > maxRad then
+                    local alpha = math.clamp(maxRad / angle, 0, 1)
+                    camera.CFrame = camera.CFrame:Lerp(desiredCF, alpha)
+                    return
+                end
+            end
+        end
+    end
+
+    -- Защита от дрожания (Jitter Fix)
+    if AIM_SMOOTHING > 0 then
+        local alpha = math.clamp(1 - math.exp(-dt / AIM_SMOOTHING), 0, 1)
+        camera.CFrame = camera.CFrame:Lerp(desiredCF, alpha)
+    else
+        -- Даже если плавность 0, используем минимальный Lerp для предотвращения войны с камерой игры
+        camera.CFrame = camera.CFrame:Lerp(desiredCF, 0.95)
+    end
+end
+
+-- ========== ОСНОВНОЙ ЦИКЛ ==========
+local function stepBody(dt)
+    dt = math.clamp(dt, 1 / 240, 0.1)
+    measureSelf(dt)
+
+    if not camera or not camera.Parent then camera = Workspace.CurrentCamera end
+    if not camera or not camera.Parent then return end
+
+    uiTimer = uiTimer + dt
+    if uiTimer >= 0.25 then
+        uiTimer = 0
+        cleanBlacklist(os.clock())
+        pcall(updateButtonText)
+    end
+
+    if not enabled then
+        if currentTarget then resetAim() end
+        return
+    end
+
+    dataTimer = dataTimer + dt
+    if dataTimer >= DATA_RATE then
+        dataTimer = 0
+        pcall(collectTelemetry, os.clock())
+    end
+
+    if currentTarget then
+        local part = getAimPart(currentTarget)
+        local pos = part and getSafePosition(part)
+        local camPos = camera.CFrame.Position
+        if not part or not pos or not isAlive(currentTarget) or (pos - camPos).Magnitude > MAX_DISTANCE * 1.2 then
+            local hadPlayer = lockedPlayer ~= nil
+            resetAim(hadPlayer)
+            if hadPlayer then relockUntil = os.clock() + RELOCK_TIME end
+        end
+    end
+
+    if not currentTarget and lockedPlayer and os.clock() < relockUntil then
+        if lockedPlayer.Parent and lockedPlayer.Character and isAlive(lockedPlayer.Character) then
+            currentTarget = lockedPlayer.Character
+        end
+    end
+
+    if not currentTarget then
+        currentTarget = selectTarget()
+        if not currentTarget then return end
+        lockedPlayer = getPlayerFromCharacter(currentTarget)
+        relockUntil = 0
+    end
+
+    if SHOW_HIGHLIGHT and currentTarget and currentTarget.Parent then
+        pcall(function()
+            if hl.Adornee ~= currentTarget then hl.Adornee = currentTarget end
+            hl.Enabled = true
+        end)
+    else
+        pcall(function() hl.Enabled = false end)
+    end
+
+    local part = getAimPart(currentTarget)
+    if not part then resetAim() return end
+
+    local now = os.clock()
+    autoTune(currentTarget, part, now)
+
+    if not aimAllowed() then return end
+
+    local aimPos = getPredictedPosition(currentTarget, part, now, dt)
+    if not aimPos then return end
+
+    applyCamera(aimPos, dt)
+end
+
+local lastWarn = 0
+local function safeStep(dt)
+    local ok, err = pcall(stepBody, dt)
+    if not ok then
+        local now = os.clock()
+        if now - lastWarn > 5 then
+            lastWarn = now
+            warn("[Aimbot v9 Optimized] step error:", err)
+        end
+    end
+end
+
+local STEP_NAME = "AimbotStep_v9Opt_" .. tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
+_G.__AimbotStepName = STEP_NAME
+
+local bound = pcall(function()
+    RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Camera.Value + RENDER_PRIORITY_OFFSET, safeStep)
+end)
+
+if not bound then
+    pcall(function() RunService:UnbindFromRenderStep(STEP_NAME) end)
+    bound = pcall(function()
+        RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Camera.Value + RENDER_PRIORITY_OFFSET, safeStep)
+    end)
+end
+if not bound then keep(RunService.RenderStepped:Connect(safeStep)) end
+
+-- ========== ХОТКЕИ ==========
+keep(UserInputService.InputBegan:Connect(function(input, processed)
+    pcall(function()
+        if processed then return end
+        if input.KeyCode == TOGGLE_KEY then
+            if _G.__AimbotToggle then _G.__AimbotToggle() end
+        elseif input.KeyCode == SWITCH_KEY then
+            if currentTarget then blacklistTarget(currentTarget) end
+            resetAim()
+        elseif HOTKEYS_ENABLED then
+            if input.KeyCode == RESET_PROFILES_KEY then
+                clearTable(PROFILES)
+                cachedPriorFactor = START_FACTOR
+                priorCacheTime = 0
+            elseif input.KeyCode == SWITCH_AIM_PART_KEY then
+                AIM_PART = (AIM_PART == "Torso") and "Head" or "Torso"
+            elseif input.KeyCode == SWITCH_PRIORITY_KEY then
+                if PRIORITY == "crosshair" then PRIORITY = "distance"
+                elseif PRIORITY == "distance" then PRIORITY = "health"
+                else PRIORITY = "crosshair" end
+            elseif input.KeyCode == TOGGLE_HIGHLIGHT_KEY then
+                SHOW_HIGHLIGHT = not SHOW_HIGHLIGHT
+                if not SHOW_HIGHLIGHT then pcall(function() hl.Enabled = false end) end
+            end
+        end
+    end)
+end))
+
+-- ========== КАМЕРА / РЕСПАВН / ВЫХОД ==========
+keep(Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    pcall(function() if Workspace.CurrentCamera then camera = Workspace.CurrentCamera end end)
+end))
+
+keep(player.CharacterAdded:Connect(function()
+    pcall(function() resetAim(); requestNPCRefresh() end)
+end))
+
+keep(Players.PlayerRemoving:Connect(function(plr)
+    pcall(function()
+        if plr == lockedPlayer or (currentTarget and plr.Character == currentTarget) then resetAim() end
+        PROFILES["p:" .. plr.UserId] = nil
+    end)
+end))
+
+-- ========== ПЕРЕКЛЮЧАТЕЛЬ ==========
+_G.__AimbotToggle = function()
+    pcall(function()
+        enabled = not enabled
+        if enabled then
+            resetAim()
+            clearTable(blacklist)
+            dataTimer = 0; uiTimer = 0
+            requestNPCRefresh()
+            updateButtonText()
+        else
+            resetAim()
+            updateButtonText()
+        end
+    end)
+end
+
+-- ========== ОЧИСТКА (ИСПРАВЛЕНА УТЕЧКА ГЛОБАЛОВ) ==========
+_G.__AimbotCleanup = function()
+    pcall(function() enabled = false end)
+    pcall(function() scriptActive = false end)
+    pcall(function() RunService:UnbindFromRenderStep(STEP_NAME) end)
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    clearTable(conns)
+    pcall(function() if hl then hl:Destroy() end end)
+    pcall(function() if gui then gui:Destroy() end end)
+    
+    -- Полная очистка глобальных переменных, чтобы не было мусора при перезапуске
+    _G.__AimbotToggle = nil
+    _G.__AimbotStepName = nil
+    _G.__AimbotCleanup = nil
+    _G.__AimbotProfiles = nil
+    _G.__AimbotSelf = nil
+    _G.__AimbotServer = nil
+end
+
+print("✅ Aimbot v9 (Optimized Edition) загружен! Все системы стабильны.")

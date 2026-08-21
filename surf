@@ -1,0 +1,200 @@
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local lp = Players.LocalPlayer
+
+local following = false
+local targetHRP = nil
+local targetPlayer = nil -- nil = NPC
+local followConn = nil
+
+-- Settings
+local SEARCH_RADIUS = 30
+local HEAD_HEIGHT = 2.2
+local SMOOTH_TIME = 30
+
+-- Компенсация задержки (ТОЛЬКО игроки)
+local LEAD_MULTIPLIER = 1
+local EXTRA_LEAD = 0.05
+local MAX_LEAD = 1
+local INTERP_DELAY = 0.02   -- буфер интерполяции для игроков; подними до 0.16–0.2 если отстаёшь
+
+local pg = lp.PlayerGui
+local old = pg:FindFirstChild("FollowGUI")
+if old then old:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "FollowGUI"
+sg.ResetOnSpawn = false
+sg.IgnoreGuiInset = true
+sg.Parent = pg
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 240, 0, 80)
+btn.Position = UDim2.new(0, 8, 0, 8)
+btn.BackgroundColor3 = Color3.fromRGB(40, 80, 160)
+btn.Text = "👣 Follow: OFF"
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 24
+btn.BorderSizePixel = 0
+btn.Active = true
+btn.Draggable = true
+btn.Parent = sg
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 20)
+
+local function getMyHRP()
+    local char = lp.Character
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getMyHum()
+    local char = lp.Character
+    if not char then return nil end
+    return char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getPingCompensation()
+    if not targetPlayer then return 0 end
+    local totalLead = 0
+    local okMy, myPing = pcall(function() return lp:GetNetworkPing() end)
+    if okMy and typeof(myPing) == "number" then
+        totalLead = totalLead + myPing * 2
+    end
+    local okT, tPing = pcall(function() return targetPlayer:GetNetworkPing() end)
+    if okT and typeof(tPing) == "number" then
+        totalLead = totalLead + tPing
+    end
+    totalLead = totalLead * LEAD_MULTIPLIER + EXTRA_LEAD
+    return math.clamp(totalLead, 0, MAX_LEAD)
+end
+
+local function findNearest()
+    local myHRP = getMyHRP()
+    if not myHRP then return nil end
+    local myPos = myHRP.Position
+    local bestDist = SEARCH_RADIUS
+    local bestHRP, bestPlayer = nil, nil
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr == lp then continue end
+        local char = plr.Character
+        if not char then continue end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then continue end
+        local dist = (hrp.Position - myPos).Magnitude
+        if dist < bestDist then
+            bestDist, bestHRP, bestPlayer = dist, hrp, plr
+        end
+    end
+
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if not obj:IsA("Model") then continue end
+        if obj == lp.Character then continue end
+        local hum = obj:FindFirstChildOfClass("Humanoid")
+        if not hum then continue end
+        local hrp = obj:FindFirstChild("HumanoidRootPart")
+        if not hrp then continue end
+        local dist = (hrp.Position - myPos).Magnitude
+        if dist < bestDist then
+            bestDist, bestHRP = dist, hrp
+            bestPlayer = Players:GetPlayerFromCharacter(obj)
+        end
+    end
+
+    return bestHRP, bestPlayer
+end
+
+local function stopFollow()
+    following = false
+    targetHRP = nil
+    targetPlayer = nil
+    if followConn then followConn:Disconnect(); followConn = nil end
+    local hum = getMyHum()
+    if hum then hum.WalkSpeed = 16 end
+    local myHRP = getMyHRP()
+    if myHRP then
+        pcall(function() myHRP.AssemblyLinearVelocity = Vector3.zero end)
+    end
+    btn.Text = "👣 Follow: OFF"
+    btn.BackgroundColor3 = Color3.fromRGB(40, 80, 160)
+end
+
+local function startFollow(hrp, plr)
+    following = true
+    targetHRP = hrp
+    targetPlayer = plr
+    btn.Text = "👣 Follow: ON"
+    btn.BackgroundColor3 = Color3.fromRGB(30, 110, 30)
+
+    local lastTargetPos = nil
+    local smoothVel = Vector3.zero
+
+    followConn = RunService.Heartbeat:Connect(function(dt)
+        local myHRP = getMyHRP()
+        local myHum = getMyHum()
+        if not myHRP or not myHum then stopFollow(); return end
+        if not targetHRP or not targetHRP.Parent then stopFollow(); return end
+
+        local ok, targetCF = pcall(function() return targetHRP.CFrame end)
+        if not ok then stopFollow(); return end
+        local targetPos = targetCF.Position
+
+        local measuredVel = Vector3.zero
+        if lastTargetPos and dt > 0 then
+            measuredVel = (targetPos - lastTargetPos) / dt
+        end
+        lastTargetPos = targetPos
+
+        if measuredVel.Magnitude > 500 then
+            measuredVel = smoothVel
+        end
+
+        local alpha = math.clamp(SMOOTH_TIME * dt, 0, 1)
+        smoothVel = smoothVel:Lerp(measuredVel, alpha)
+
+        local goalBasePos
+        if targetPlayer then
+            -- ИГРОК: упреждение (свой кадр + буфер интерполяции + пинг)
+            local lead = dt + INTERP_DELAY + getPingCompensation()
+            goalBasePos = targetPos + smoothVel * lead
+        else
+            -- NPC: не трогаем, просто сидим точно на голове
+            goalBasePos = targetPos
+        end
+
+        local headOffset = 4.5
+        local targetHead = targetHRP.Parent and targetHRP.Parent:FindFirstChild("Head")
+        if targetHead then
+            headOffset = (targetHead.Position.Y + targetHead.Size.Y / 2)
+                - targetPos.Y + HEAD_HEIGHT
+        end
+
+        local goalPos = goalBasePos + Vector3.new(0, headOffset, 0)
+
+        pcall(function()
+            myHRP.CFrame = myHRP.CFrame.Rotation + goalPos
+        end)
+        pcall(function()
+            myHRP.AssemblyLinearVelocity = smoothVel
+        end)
+    end)
+end
+
+btn.MouseButton1Click:Connect(function()
+    if following then stopFollow(); return end
+    local hrp, plr = findNearest()
+    if not hrp then
+        btn.Text = "❌ Никого нет (30 studs)"
+        task.delay(1.5, function()
+            if btn.Parent and not following then
+                btn.Text = "👣 Follow: OFF"
+            end
+        end)
+        return
+    end
+    startFollow(hrp, plr)
+end)
+
+print("[Follow] v16: NPC не трогаем (на голову), упреждение только для игроков")

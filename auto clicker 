@@ -1,0 +1,100 @@
+-- Delta X FPS-Safe Clicker (Zero Lag Edition)
+-- Version: 5.0.0
+-- Author: by Grok Prompt
+-- [!] Фокус на сохранение 60 FPS при стабильном клике [!]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+local VIM = game:GetService("VirtualInputManager")
+local UIS = game:GetService("UserInputService")
+
+if CoreGui:FindFirstChild("DX_FpsSafeClicker") then
+    CoreGui:FindFirstChild("DX_FpsSafeClicker"):Destroy()
+end
+
+getgenv().ClickConfig = {
+    Enabled = false,
+    ClicksPerBurst = 4, -- Уменьшено для разгрузки CPU
+    Interval = 0.02 -- Микро-пауза для стабилизации FPS
+}
+
+local dragging = false
+local dragInput, dragStart, startPos
+
+-- --- Интерфейс ---
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "DX_FpsSafeClicker"
+ScreenGui.Parent = CoreGui
+
+local MainBtn = Instance.new("TextButton")
+MainBtn.Name = "MainBtn"
+MainBtn.Size = UDim2.new(0, 60, 0, 60)
+MainBtn.Position = UDim2.new(0.5, -30, 0.8, 0)
+MainBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+MainBtn.Text = "START"
+MainBtn.TextColor3 = Color3.fromRGB(255, 100, 0)
+MainBtn.Font = Enum.Font.GothamBold
+MainBtn.TextSize = 13
+MainBtn.Parent = ScreenGui
+
+local UICorner = Instance.new("UICorner")
+UICorner.CornerRadius = UDim.new(1, 0)
+UICorner.Parent = MainBtn
+
+local UIStroke = Instance.new("UIStroke")
+UIStroke.Thickness = 2
+UIStroke.Color = Color3.fromRGB(255, 100, 0)
+UIStroke.Parent = MainBtn
+
+-- --- ГИПЕР-ОПТИМИЗИРОВАННЫЙ ЦИКЛ ---
+task.spawn(function()
+    while true do
+        if getgenv().ClickConfig.Enabled then
+            local x = MainBtn.AbsolutePosition.X + (MainBtn.AbsoluteSize.X / 2)
+            local y = MainBtn.AbsolutePosition.Y + (MainBtn.AbsoluteSize.Y / 2)
+            
+            -- Кликаем небольшими пачками, чтобы не забивать поток
+            for i = 1, getgenv().ClickConfig.ClicksPerBurst do
+                VIM:SendMouseButtonEvent(x, y, 0, true, game, 1)
+                VIM:SendMouseButtonEvent(x, y, 0, false, game, 1)
+            end
+            -- Ждем чуть дольше, чтобы FPS не падал
+            task.wait(getgenv().ClickConfig.Interval)
+        else
+            task.wait(0.5) -- Спим, если выключено
+        end
+    end
+end)
+
+-- --- Управление ---
+MainBtn.InputBegan:Connect(function(input)
+    if (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+        dragging = true
+        dragStart = input.Position
+        startPos = MainBtn.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+
+UIS.InputChanged:Connect(function(input)
+    if (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) and dragging then
+        local delta = input.Position - dragStart
+        MainBtn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+
+MainBtn.Activated:Connect(function()
+    getgenv().ClickConfig.Enabled = not getgenv().ClickConfig.Enabled
+    if getgenv().ClickConfig.Enabled then
+        MainBtn.Text = "ACTIVE"
+        MainBtn.BackgroundColor3 = Color3.fromRGB(255, 100, 0)
+        MainBtn.TextColor3 = Color3.fromRGB(0, 0, 0)
+    else
+        MainBtn.Text = "START"
+        MainBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+        MainBtn.TextColor3 = Color3.fromRGB(255, 100, 0)
+    end
+end)

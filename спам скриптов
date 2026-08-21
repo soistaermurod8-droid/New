@@ -1,0 +1,92 @@
+-- Delta X: Snow Eternal Max (High Speed & Anti-Lag)
+-- Author: by Snow (Снег)
+
+local CoreGui = game:GetService("CoreGui")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+
+-- Очистка
+if CoreGui:FindFirstChild("SnowEternalMax") then CoreGui.SnowEternalMax:Destroy() end
+
+local sg = Instance.new("ScreenGui", CoreGui)
+sg.Name = "SnowEternalMax"
+sg.DisplayOrder = 999999
+sg.ResetOnSpawn = false
+
+-- ГЛАВНОЕ ПОЛЕ (Оптимизированный рендер)
+local box = Instance.new("TextBox", sg)
+box.Size = UDim2.new(0, 100, 0, 45)
+box.Position = UDim2.new(0.5, -50, 0.45, 0)
+box.Text = [[local args = {"clonePet", game:GetService("Players").LocalPlayer.petsFolder.Skyblade["Twin Element Birdies"]}
+game:GetService("ReplicatedStorage").rEvents.petCloneEvent:FireServer(unpack(args))]]
+box.MultiLine = true
+box.TextWrapped = true
+box.ClearTextOnFocus = false
+box.TextSize = 7
+box.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+box.TextColor3 = Color3.fromRGB(0, 255, 150)
+box.Font = Enum.Font.Code
+box.Active = true
+Instance.new("UICorner", box)
+local stroke = Instance.new("UIStroke", box)
+stroke.Color = Color3.fromRGB(0, 120, 255)
+stroke.Thickness = 1.2
+
+-- КНОПКА
+local btn = Instance.new("TextButton", sg)
+btn.Size = UDim2.new(0, 100, 0, 25)
+btn.Position = box.Position + UDim2.new(0, 0, 0, 50)
+btn.Text = "START"
+btn.TextSize = 10
+btn.BackgroundColor3 = Color3.fromRGB(0, 120, 255)
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.Font = Enum.Font.Code
+Instance.new("UICorner", btn)
+
+-- ОПТИМИЗИРОВАННЫЙ DRAG (Без лагов)
+local dragging, dragStart, startPos
+box.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = box.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+
+UIS.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        box.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        btn.Position = box.Position + UDim2.new(0, 0, 0, 50)
+    end
+end)
+
+-- УЛЬТРА-СКОРОСТНОЙ СПАМ (task.wait)
+local active = false
+btn.MouseButton1Click:Connect(function()
+    active = not active
+    btn.Text = active and "SPAMMING..." or "START"
+    btn.BackgroundColor3 = active and Color3.fromRGB(200, 0, 0) or Color3.fromRGB(0, 120, 255)
+    
+    if active then
+        local code = box.Text
+        local fn = loadstring(code)
+        if fn then
+            task.spawn(function()
+                -- Кэшируем функцию для скорости
+                local fastCall = fn 
+                while active do
+                    local success = pcall(fastCall)
+                    if not success then task.wait(1) end -- Пауза при ошибке, чтобы не крашнуло
+                    task.wait() -- Максимально быстрая задержка без лагов (примерно 0.03 сек)
+                end
+            end)
+        else
+            active = false
+            btn.Text = "CODE ERR"
+        end
+    end
+end)

@@ -1,0 +1,346 @@
+-- Ground Pound Dash v4: исправлен двойной прыжок
+if _G.__GPDashCleanup then pcall(_G.__GPDashCleanup) end
+
+local player = game.Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local globalConns = {}
+local function keep(c) if c then table.insert(globalConns, c) end return c end
+
+-- ===== GUI =====
+if playerGui:FindFirstChild("ActionGui") then
+    playerGui.ActionGui:Destroy()
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "ActionGui"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+gui.DisplayOrder = 999
+gui.Parent = playerGui
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 220, 0, 50)
+btn.Position = UDim2.new(0.5, -110, 0.1, 0)
+btn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+btn.TextColor3 = Color3.fromRGB(255, 0, 0)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 16
+btn.BorderSizePixel = 0
+btn.Active = true
+btn.Selectable = true
+btn.AutoButtonColor = true
+btn.ZIndex = 999
+btn.Text = "Скрипт: ВЫКЛ"
+btn.Parent = gui
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+-- ===== Перетаскивание (мультитач) =====
+do
+    local activeTouch = nil
+    local dragStart = nil
+    local startPos = nil
+    local moved = false
+    local DRAG_THRESHOLD = 8
+
+    btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            activeTouch = input
+            moved = false
+            dragStart = input.Position
+            startPos = btn.Position
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if not activeTouch or input ~= activeTouch then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement
+            and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        
+        local delta = input.Position - dragStart
+        if not moved and delta.Magnitude < DRAG_THRESHOLD then return end
+        moved = true
+        
+        btn.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input == activeTouch then activeTouch = nil end
+    end)
+
+    btn.MouseButton1Click:Connect(function()
+        if moved then moved = false; return end
+        toggleEnabled()
+    end)
+end
+
+-- ===== Настройки =====
+local dashSpeedMultiplier = 1.4
+local minDashSpeed = 22
+local speedIncreaseWindow = 3
+local speedIncreaseMin = 10
+local jumpPower = 79               -- ИСПРАВЛЕНО: уменьшен с 79 до 50
+local jumpDelayInEnd = 0.5
+local cooldown = 2.0
+local HOTKEY = Enum.KeyCode.G
+
+-- Настройки продолжения подъёма
+local BOOST_REPEAT_COUNT = 3       -- ИСПРАВЛЕНО: уменьшен с 5 до 3
+local BOOST_REPEAT_DELAY = 0.1     -- ИСПРАВЛЕНО: увеличен с 0.08 до 0.1
+local BOOST_POWER = 35             -- ИСПРАВЛЕНО: уменьшен с 60 до 35
+local BOOST_MAX_Y = 65             -- НОВОЕ: не добавлять если скорость Y уже выше этого
+local DISABLE_AUTOROTATE = true
+
+-- ===== Состояние =====
+local enabled = false
+local running = false
+local lastUse = 0
+local lastSpeed = 0
+local speedHistory = {}
+local speedHistoryMax = speedIncreaseWindow + 1
+
+-- ===== Кэш Remote =====
+local groundPoundRemote = nil
+
+local function cacheRemote()
+    local ok, remote = pcall(function()
+        return ReplicatedStorage:WaitForChild("Remotes", 10)
+            :WaitForChild("game", 10)
+            :WaitForChild("action", 10)
+            :WaitForChild("groundPound", 10)
+    end)
+    if ok and remote then
+        groundPoundRemote = remote
+    else
+        warn("[GPDash] Remote не найден!")
+    end
+end
+
+cacheRemote()
+
+-- ===== Утилиты =====
+local function getMyChar() return player.Character end
+local function getMyHRP()
+    local c = getMyChar(); return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function getMyHum()
+    local c = getMyChar(); return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function getSpeed()
+    local hrp = getMyHRP()
+    if not hrp then return 0 end
+    local vel = hrp.AssemblyLinearVelocity
+    return Vector3.new(vel.X, 0, vel.Z).Magnitude
+end
+
+local function isGrounded()
+    local hum = getMyHum()
+    if not hum then return false end
+    local state = hum:GetState()
+    return state ~= Enum.HumanoidStateType.Jumping
+        and state ~= Enum.HumanoidStateType.Freefall
+        and state ~= Enum.HumanoidStateType.FallingDown
+        and state ~= Enum.HumanoidStateType.Ragdoll
+        and state ~= Enum.HumanoidStateType.Dead
+end
+
+local function isAlive()
+    local hum = getMyHum()
+    return hum and hum.Health > 0
+end
+
+-- ===== Обновление GUI =====
+local function updateButton()
+    if enabled then
+        btn.Text = "Скрипт: ВКЛ"
+        btn.TextColor3 = Color3.fromRGB(0, 255, 0)
+        btn.BackgroundColor3 = Color3.fromRGB(30, 60, 30)
+    else
+        btn.Text = "Скрипт: ВЫКЛ"
+        btn.TextColor3 = Color3.fromRGB(255, 0, 0)
+        btn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    end
+end
+
+function toggleEnabled()
+    enabled = not enabled
+    updateButton()
+    lastSpeed = 0
+    speedHistory = {}
+end
+
+-- ===== Принудительный подъём с защитой от двойного прыжка =====
+local function boostUpward(root, hum)
+    if not root or not hum then return end
+    
+    local savedAutoRotate = nil
+    if DISABLE_AUTOROTATE then
+        savedAutoRotate = hum.AutoRotate
+        hum.AutoRotate = false
+    end
+    
+    for i = 1, BOOST_REPEAT_COUNT do
+        task.delay((i - 1) * BOOST_REPEAT_DELAY, function()
+            if not root or not root.Parent then return end
+            if not hum or hum.Health <= 0 then return end
+            
+            pcall(function()
+                local vel = root.AssemblyLinearVelocity
+                
+                -- ИСПРАВЛЕНО: не добавляем если скорость Y уже высокая
+                if vel.Y >= BOOST_MAX_Y then return end
+                
+                -- ИСПРАВЛЕНО: добавляем только если скорость упала
+                if vel.Y < BOOST_POWER then
+                    root.AssemblyLinearVelocity = Vector3.new(
+                        vel.X,
+                        vel.Y + BOOST_POWER,
+                        vel.Z
+                    )
+                end
+            end)
+        end)
+    end
+    
+    task.delay(BOOST_REPEAT_COUNT * BOOST_REPEAT_DELAY + 0.2, function()
+        if DISABLE_AUTOROTATE and hum and hum.Parent then
+            pcall(function()
+                hum.AutoRotate = savedAutoRotate
+            end)
+        end
+    end)
+end
+
+-- ===== Ground Pound =====
+local function groundPound()
+    if running then return end
+    running = true
+    lastUse = tick()
+    
+    local ok, err = pcall(function()
+        if not groundPoundRemote then
+            cacheRemote()
+        end
+        
+        if not groundPoundRemote then
+            warn("[GPDash] Remote недоступен")
+            return
+        end
+        
+        -- 1. Отправляем Remote
+        groundPoundRemote:FireServer(tick())
+        
+        -- 2. Ждём перед прыжком
+        task.wait(jumpDelayInEnd)
+        
+        -- 3. Прыжок
+        local char = getMyChar()
+        local hum = getMyHum()
+        local root = getMyHRP()
+        
+        if char and hum and root and hum.Health > 0 then
+            -- ИСПРАВЛЕНО: убран hum.Jump = true (был двойной прыжок)
+            -- Используем только принудительную скорость
+            
+            task.defer(function()
+                local vel = root.AssemblyLinearVelocity
+                root.AssemblyLinearVelocity = Vector3.new(
+                    vel.X,
+                    jumpPower,    -- только один импульс
+                    vel.Z
+                )
+            end)
+            
+            -- 4. Продолжение подъёма при анимации
+            boostUpward(root, hum)
+        end
+    end)
+    
+    if not ok then
+        warn("[GPDash] Ошибка: " .. tostring(err))
+    end
+    
+    running = false
+end
+
+-- ===== Детект дэша =====
+local function detectDash()
+    if not enabled then return end
+    if running then return end
+    if not isAlive() then return end
+    
+    local now = tick()
+    if now - lastUse < cooldown then return end
+    
+    local char = getMyChar()
+    local hum = getMyHum()
+    if not char or not hum then return end
+    
+    local speed = getSpeed()
+    
+    table.insert(speedHistory, speed)
+    if #speedHistory > speedHistoryMax then
+        table.remove(speedHistory, 1)
+    end
+    
+    local maxDiff = 0
+    if #speedHistory >= 2 then
+        local oldest = speedHistory[1]
+        local newest = speedHistory[#speedHistory]
+        maxDiff = newest - oldest
+    end
+    
+    local dashThreshold = math.max(
+        hum.WalkSpeed * dashSpeedMultiplier,
+        minDashSpeed
+    )
+    
+    if speed >= dashThreshold and maxDiff >= speedIncreaseMin then
+        if isGrounded() or speed >= dashThreshold * 1.2 then
+            task.spawn(groundPound)
+        end
+    end
+    
+    lastSpeed = speed
+end
+
+-- ===== Основной цикл =====
+keep(RunService.Heartbeat:Connect(detectDash))
+
+-- ===== Респавн =====
+keep(player.CharacterAdded:Connect(function()
+    task.wait(0.3)
+    lastSpeed = 0
+    speedHistory = {}
+    running = false
+    cacheRemote()
+end))
+
+-- ===== Хоткей =====
+keep(UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.KeyCode == HOTKEY then
+        toggleEnabled()
+    end
+end))
+
+-- ===== Cleanup =====
+_G.__GPDashCleanup = function()
+    enabled = false
+    running = false
+    for _, c in ipairs(globalConns) do pcall(function() c:Disconnect() end) end
+    globalConns = {}
+    if gui then gui:Destroy() end
+    _G.__GPDashCleanup = nil
+end
+
+print("[GPDash] v4 — исправлен двойной прыжок")

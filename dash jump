@@ -1,0 +1,173 @@
+-- LocalScript в StarterPlayer > StarterPlayerScripts
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+
+-- Config ---------------------------------------------------------
+local CONFIG = {
+	ACCEL_JUMP  = 12,    -- скачок скорости за 1 кадр = старт дэша (главный детект)
+	DASH_SPEED  = 28,    -- минимальная скорость, чтобы считать это дэшем
+	BLOCK_TIME  = 0.1,   -- сколько держать блок (сек)
+	JUMP_POWER  = 50,    -- сила прыжка
+	COOLDOWN    = 0.4,   -- задержка между срабатываниями
+}
+
+-- Ищем remote 'block' с таймаутом (не блокируя GUI) --------------
+local blockRemote
+task.spawn(function()
+	local remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
+	local gameFolder = remotes and remotes:WaitForChild("game", 15)
+	local action = gameFolder and gameFolder:WaitForChild("action", 15)
+	blockRemote = action and action:WaitForChild("block", 15)
+	if not blockRemote then
+		warn("[DashBlockJump] Не найден remote 'block'.")
+	end
+end)
+
+local function fireBlock(state)
+	if blockRemote then
+		pcall(function() blockRemote:FireServer(state) end)
+	end
+end
+
+-- State ----------------------------------------------------------
+local enabled = false
+local busy = false
+local lastTrigger = 0
+local prevSpeed = 0
+
+-- Helpers --------------------------------------------------------
+local function getCharacterParts()
+	local char = player.Character
+	if not char then return nil, nil end
+	local root = char:FindFirstChild("HumanoidRootPart")
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	return root, hum
+end
+
+-- Проверка: персонаж на земле (не в прыжке/падении)
+local function isGrounded(humanoid)
+	if not humanoid then return false end
+	local state = humanoid:GetState()
+	if state == Enum.HumanoidStateType.Jumping
+	or state == Enum.HumanoidStateType.Freefall then
+		return false
+	end
+	return true
+end
+
+-- Прыжок (только на земле)
+local function doJump(humanoid)
+	if not humanoid then return end
+	pcall(function()
+		humanoid.UseJumpPower = true
+		humanoid.JumpPower = CONFIG.JUMP_POWER
+		humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+		humanoid.Jump = true
+	end)
+end
+
+-- Блок -> прыжок (запускается МГНОВЕННО в момент старта дэша)
+local function doBlockJump(humanoid)
+	if busy then return end
+	if os.clock() - lastTrigger < CONFIG.COOLDOWN then return end
+	busy = true
+	lastTrigger = os.clock()
+
+	task.spawn(function()
+		fireBlock(true)
+		task.wait(CONFIG.BLOCK_TIME)
+		fireBlock(false)
+		doJump(humanoid)
+		busy = false
+	end)
+end
+
+-- Детект СТАРТА дэша по резкому ускорению за один кадр -----------
+RunService.Heartbeat:Connect(function()
+	if not enabled then return end
+
+	local root, hum = getCharacterParts()
+	if not root or not hum then
+		prevSpeed = 0
+		return
+	end
+
+	-- не работаем в воздухе
+	if not isGrounded(hum) then
+		prevSpeed = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z).Magnitude
+		return
+	end
+
+	local vel = root.AssemblyLinearVelocity
+	local speed = Vector3.new(vel.X, 0, vel.Z).Magnitude
+
+	-- ускорение = насколько скорость подскочила с прошлого кадра
+	local accel = speed - prevSpeed
+
+	-- старт дэша: резкий скачок скорости И итоговая скорость выше минимума
+	if accel > CONFIG.ACCEL_JUMP and speed > CONFIG.DASH_SPEED then
+		doBlockJump(hum)
+	end
+
+	prevSpeed = speed
+end)
+
+-- Сброс при респавне ---------------------------------------------
+player.CharacterAdded:Connect(function()
+	busy = false
+	prevSpeed = 0
+	fireBlock(false)
+end)
+
+-- GUI (кнопка вкл/выкл) ------------------------------------------
+local pg = player:WaitForChild("PlayerGui")
+local old = pg:FindFirstChild("DashBlockJumpGUI")
+if old then old:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "DashBlockJumpGUI"
+sg.ResetOnSpawn = false
+sg.IgnoreGuiInset = true
+sg.Parent = pg
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(0, 200, 0, 44)
+btn.Position = UDim2.new(0, 8, 0, 60)
+btn.BackgroundColor3 = Color3.fromRGB(50, 50, 56)
+btn.Text = "Dash Block+Jump: OFF"
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 14
+btn.BorderSizePixel = 0
+btn.AutoButtonColor = true
+btn.Active = true
+btn.Draggable = true
+btn.Parent = sg
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+
+local function toggle()
+	enabled = not enabled
+	btn.Text = enabled and "Dash Block+Jump: ON" or "Dash Block+Jump: OFF"
+	btn.BackgroundColor3 = enabled and Color3.fromRGB(30, 120, 40) or Color3.fromRGB(50, 50, 56)
+	if not enabled then
+		fireBlock(false)
+		busy = false
+	end
+end
+
+btn.MouseButton1Click:Connect(toggle)
+
+UserInputService.InputBegan:Connect(function(input, gpe)
+	if gpe then return end
+	if input.KeyCode == Enum.KeyCode.RightControl then
+		toggle()
+	end
+end)
+
+print("[DashBlockJump] Ready. JumpPower=" .. CONFIG.JUMP_POWER ..
+	", AccelJump=" .. CONFIG.ACCEL_JUMP .. ". Кнопка или RightCtrl.")
